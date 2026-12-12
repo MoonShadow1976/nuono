@@ -165,6 +165,8 @@ pub(crate) fn route_capability(method: &axum::http::Method, path: &str) -> Capab
             (&Method::GET | &Method::DELETE, ["sessions", id]) => !id.is_empty(),
             (&Method::POST, ["sessions", id, "messages"]) => !id.is_empty(),
             (&Method::GET, ["sessions", id, "media", media]) => !id.is_empty() && !media.is_empty(),
+            (&Method::GET, ["sessions", id, "events"]) => !id.is_empty(),
+            (&Method::POST, ["sessions", id, "stop"]) => !id.is_empty(),
             _ => false,
         };
         return if allowed {

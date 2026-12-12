@@ -20,6 +20,19 @@ pub struct GroupBotRow {
 impl Database {
     /// 同步一条 OneBot 群记录，返回内部群对象 ID 以及是否为新建记录。
     pub async fn upsert_synced_group(&self, g: &serde_json::Value) -> Result<(i64, bool)> {
+        self.upsert_synced_group_for_platform("onebot", g).await
+    }
+
+    /// 同步一条数字群号平台（OneBot / Milky）的群记录，返回内部群对象 ID 以及是否为新建记录。
+    pub async fn upsert_synced_group_for_platform(
+        &self,
+        platform: &str,
+        g: &serde_json::Value,
+    ) -> Result<(i64, bool)> {
+        let platform = platform.trim();
+        if platform.is_empty() {
+            return Err(NuonoError::InvalidInput("群同步平台标识不能为空".into()));
+        }
         let native = g
             .get("group_id")
             .and_then(|v| {
@@ -32,11 +45,12 @@ impl Database {
             .parse::<i64>()
             .ok()
             .filter(|n| *n > 0 && n.to_string() == native)
-            .ok_or_else(|| NuonoError::InvalidInput("OneBot 群号必须为规范正整数".into()))?;
-        let identity = GroupIdentity::onebot(&number.to_string());
-        let existed = self.group_for_onebot(&native).await?.is_some();
+            .ok_or_else(|| NuonoError::InvalidInput("群号必须为规范正整数".into()))?;
+        let identity = GroupIdentity::native_group(platform, &number.to_string());
+        let existed = self.group_for_identity(&identity).await?.is_some();
         let name = g
             .get("group_name")
+            .or_else(|| g.get("name"))
             .and_then(|v| v.as_str())
             .map(sanitize_group_display_name)
             .unwrap_or_default();

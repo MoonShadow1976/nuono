@@ -252,7 +252,7 @@ impl Database {
             || settings.effective_limit(None, now),
             |row| row.limit(settings, now),
         );
-        if limit == 0 && !control {
+        if limit.is_none() && !control {
             return Ok(Unavailable);
         }
         let day = now.timestamp().div_euclid(DAY_SECONDS);
@@ -261,7 +261,11 @@ impl Database {
             .map(|row| row.requests(day))
             .transpose()?
             .unwrap_or_default();
-        if requests.len() >= limit as usize && !control {
+        if let Some(cap) = limit
+            && cap > 0
+            && requests.len() >= cap as usize
+            && !control
+        {
             return Ok(Exhausted);
         }
         let id = uuid::Uuid::new_v4().simple().to_string();

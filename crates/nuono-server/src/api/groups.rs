@@ -120,6 +120,7 @@ async fn enrich_groups(state: &AppState, groups: &mut [nuono_core::service::grou
     for group in groups {
         let base = match group.platform.as_str() {
             "onebot" => "OneBot v11",
+            "milky" => "Milky",
             "qq_official" => "QQ 官方",
             "feishu" => "飞书",
             "telegram" => "Telegram",
@@ -196,7 +197,11 @@ async fn enrich_groups(state: &AppState, groups: &mut [nuono_core::service::grou
                             platform: row.platform.clone(),
                             label,
                             online: instance.connected,
-                            avatar_url: instance.avatar_url.clone(),
+                            avatar_url: instance.avatar_url.clone().or_else(|| {
+                                (row.platform == "milky")
+                                    .then(|| onebot_avatar_url(&row.bot_id))
+                                    .flatten()
+                            }),
                         });
                     } else {
                         let online = route_instance_by_bot
@@ -206,7 +211,9 @@ async fn enrich_groups(state: &AppState, groups: &mut [nuono_core::service::grou
                             platform: row.platform.clone(),
                             label: row.bot_id.clone(),
                             online,
-                            avatar_url: None,
+                            avatar_url: (row.platform == "milky")
+                                .then(|| onebot_avatar_url(&row.bot_id))
+                                .flatten(),
                         });
                     }
                 }
@@ -519,6 +526,26 @@ pub async fn toggle(
     }
 }
 
+async fn resolve_milky_route(
+    state: &AppState,
+    bot_id: &str,
+) -> Option<nuono_core::core::RuntimeBotRoute> {
+    let target = bot_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    state
+        .manager
+        .event_kernel
+        .action_router()
+        .connected_routes()
+        .into_iter()
+        .find(|route| {
+            route.platform == "milky"
+                && (route.bot_self_id == target || route.instance_id == target)
+        })
+}
+
 async fn resolve_qq_official_route(
     state: &AppState,
     bot_id: &str,
@@ -605,6 +632,16 @@ pub async fn sync_groups(
         };
     }
 
+    if let Some(route) = resolve_milky_route(&state, &bot_id).await {
+        let router = state.manager.event_kernel.action_router();
+        return match nuono_core::service::groups::sync_milky_groups(&state.db, &router, &route)
+            .await
+        {
+            Ok(summary) => ApiResponse::ok(summary),
+            Err(e) => ApiResponse::from_err(&e),
+        };
+    }
+
     if let Some((route, namespace)) = resolve_qq_official_route(&state, &bot_id, None).await {
         let router = state.manager.event_kernel.action_router();
         return match nuono_core::service::groups::sync_qq_official_groups(
@@ -656,6 +693,18 @@ pub async fn sync_group_info(
             nuono_core::service::groups::get_onebot_group_info(
                 &state.manager.api_client,
                 &tx,
+                &target.native_group_id,
+            )
+            .await
+        }
+        nuono_core::service::groups::ManagedGroupPlatform::Milky => {
+            let Some(route) = resolve_milky_route(&state, &bot_id).await else {
+                return ApiResponse::conflict(format!("Milky 机器人 {} 未在线", bot_id));
+            };
+            let router = state.manager.event_kernel.action_router();
+            nuono_core::service::groups::get_milky_group_info(
+                &router,
+                &route,
                 &target.native_group_id,
             )
             .await
@@ -742,6 +791,18 @@ pub async fn get_members(
             )
             .await
         }
+        nuono_core::service::groups::ManagedGroupPlatform::Milky => {
+            let Some(route) = resolve_milky_route(&state, &bot_id).await else {
+                return ApiResponse::conflict(format!("Milky 机器人 {} 未在线", bot_id));
+            };
+            let router = state.manager.event_kernel.action_router();
+            nuono_core::service::groups::get_milky_group_members(
+                &router,
+                &route,
+                &target.native_group_id,
+            )
+            .await
+        }
         nuono_core::service::groups::ManagedGroupPlatform::QqOfficial => {
             let Some((route, _)) =
                 resolve_qq_official_route(&state, &bot_id, Some(&target.namespace)).await
@@ -804,6 +865,19 @@ pub async fn send_message(
             nuono_core::service::groups::send_group_message(
                 &state.manager.api_client,
                 &tx,
+                &target.native_group_id,
+                &body.content,
+            )
+            .await
+        }
+        nuono_core::service::groups::ManagedGroupPlatform::Milky => {
+            let Some(route) = resolve_milky_route(&state, &bot_id).await else {
+                return ApiResponse::conflict(format!("Milky 机器人 {} 未在线", bot_id));
+            };
+            let router = state.manager.event_kernel.action_router();
+            nuono_core::service::groups::send_milky_group_message(
+                &router,
+                &route,
                 &target.native_group_id,
                 &body.content,
             )
@@ -873,6 +947,20 @@ pub async fn ban_member(
             nuono_core::service::groups::set_group_ban(
                 &state.manager.api_client,
                 &tx,
+                &target.native_group_id,
+                &body.user_id,
+                body.duration_secs,
+            )
+            .await
+        }
+        nuono_core::service::groups::ManagedGroupPlatform::Milky => {
+            let Some(route) = resolve_milky_route(&state, &bot_id).await else {
+                return ApiResponse::conflict(format!("Milky 机器人 {} 未在线", bot_id));
+            };
+            let router = state.manager.event_kernel.action_router();
+            nuono_core::service::groups::set_milky_group_ban(
+                &router,
+                &route,
                 &target.native_group_id,
                 &body.user_id,
                 body.duration_secs,
@@ -976,6 +1064,19 @@ pub async fn kick_member(
             nuono_core::service::groups::set_group_kick(
                 &state.manager.api_client,
                 &tx,
+                &target.native_group_id,
+                &body.user_id,
+            )
+            .await
+        }
+        nuono_core::service::groups::ManagedGroupPlatform::Milky => {
+            let Some(route) = resolve_milky_route(&state, &bot_id).await else {
+                return ApiResponse::conflict(format!("Milky 机器人 {} 未在线", bot_id));
+            };
+            let router = state.manager.event_kernel.action_router();
+            nuono_core::service::groups::set_milky_group_kick(
+                &router,
+                &route,
                 &target.native_group_id,
                 &body.user_id,
             )

@@ -151,12 +151,14 @@ impl OutputSettings {
     }
 }
 
-/// 流式输出进度快照（通过 `watch` 通道仅保留最新累计文本，不逐 token 排队；
+/// 流式输出进度快照（通过 `watch` 通道仅保留最新累计文本与工具状态，不逐 token 排队；
 /// `complete` 仅代表模型生成完毕，不代表平台已投递成功）。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutputProgress {
     /// 截至目前已生成的累计文本（不超过 `MAX_OUTPUT_BYTES`），便于接收方直接合并中间更新。
     pub content: String,
+    /// 当前正在执行的只读/联网工具列表（用于网页端实时展示检索或工具调用进度）。
+    pub active_tools: Vec<String>,
     /// 提供方已成功结束；投递仍由宿主负责。
     pub complete: bool,
 }

@@ -1,8 +1,16 @@
 //! 账号级网页对话接口：复用与沙盒测试模式相同的指令、插件及 AI 处理管线。
-use axum::{extract::State, response::Response};
+use axum::{
+    extract::State,
+    http::header::CACHE_CONTROL,
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+};
 use nuono_core::{
     auth::Capability,
     error::{NuonoError, Result},
+    service::assistant::AssistantStreamEvent,
 };
 use serde::Deserialize;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -13,7 +21,7 @@ use super::{
 };
 use crate::{
     AppState,
-    sandbox::{MessageReceipt, SendMessage, SessionSnapshot},
+    sandbox::{MessageReceipt, SendMessage, SessionSnapshot, SessionStreamEvent},
 };
 
 /// 会话身份完全由当前已认证的登录账号派生，不接受客户端自报身份。
@@ -140,6 +148,138 @@ async fn media(
     }))
 }
 
+#[utoipa::path(get, path="/sessions/{id}/events", operation_id="chat_stream_session", tag="chat",
+    params(("id"=String,Path),("after"=Option<u64>,Query)),
+    responses((status=200, content_type="text/event-stream", description="网页对话实时 SSE 流，推送会话消息、流式草稿与工具进度")))]
+async fn events(
+    State(state): State<AppState>,
+    ApiCaller(caller): ApiCaller,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(query): ApiQuery<HistoryQuery>,
+) -> Response {
+    let owner = match owner(&caller) {
+        Ok(owner) => owner,
+        Err(error) => return ApiResponse::<()>::from_err(&error).into_response(),
+    };
+    if let Err(error) = state.sandbox.require_conversation(owner, &id) {
+        return ApiResponse::<()>::from_err(&error).into_response();
+    }
+    let (snapshot, mut session_rx) = match state.sandbox.subscribe(owner, &id, query.after) {
+        Ok(pair) => pair,
+        Err(error) => return ApiResponse::<()>::from_err(&error).into_response(),
+    };
+    let mut assistant_rx = state.manager.event_kernel.assistant.subscribe_stream(owner);
+    let sandbox = state.sandbox;
+    let session_id = id;
+    let (tx, rx) =
+        tokio::sync::mpsc::channel::<std::result::Result<Event, std::convert::Infallible>>(64);
+    tokio::spawn(async move {
+        if let Ok(payload) = serde_json::to_string(&snapshot)
+            && tx
+                .send(Ok(Event::default().event("snapshot").data(payload)))
+                .await
+                .is_err()
+        {
+            return;
+        }
+        let mut assistant_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                session_event = session_rx.recv() => match session_event {
+                    Ok(SessionStreamEvent::Message { message, processing, cursor }) => {
+                        let payload = serde_json::json!({
+                            "message": message,
+                            "processing": processing,
+                            "cursor": cursor,
+                        })
+                        .to_string();
+                        if tx.send(Ok(Event::default().event("message").data(payload))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(SessionStreamEvent::Status { processing, cursor }) => {
+                        let payload = serde_json::json!({
+                            "processing": processing,
+                            "cursor": cursor,
+                        })
+                        .to_string();
+                        if tx.send(Ok(Event::default().event("status").data(payload))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(SessionStreamEvent::Closed) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if let Ok(fresh) = sandbox.snapshot(owner, &session_id, 0)
+                            && let Ok(payload) = serde_json::to_string(&fresh)
+                            && tx.send(Ok(Event::default().event("snapshot").data(payload))).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                },
+                assistant_event = assistant_rx.recv(), if assistant_open => match assistant_event {
+                    Ok(AssistantStreamEvent::Draft { turn_id, content, active_tools }) => {
+                        let payload = serde_json::json!({
+                            "turn_id": turn_id,
+                            "content": content,
+                            "active_tools": active_tools,
+                        })
+                        .to_string();
+                        if tx.send(Ok(Event::default().event("draft").data(payload))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(AssistantStreamEvent::Done { turn_id }) => {
+                        let payload = serde_json::json!({ "turn_id": turn_id }).to_string();
+                        if tx.send(Ok(Event::default().event("draft_done").data(payload))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        assistant_open = false;
+                    }
+                },
+            }
+        }
+    });
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|event| (event, rx))
+    });
+    (
+        [(CACHE_CONTROL, "no-store")],
+        Sse::new(stream).keep_alive(KeepAlive::default()),
+    )
+        .into_response()
+}
+
+#[utoipa::path(post, path="/sessions/{id}/stop", operation_id="chat_stop_generation", tag="chat",
+    params(("id"=String,Path)), responses((status=200, body=ApiResponse<bool>)))]
+async fn stop(
+    State(state): State<AppState>,
+    ApiCaller(caller): ApiCaller,
+    ApiPath(id): ApiPath<String>,
+) -> ApiReply<bool> {
+    let owner = match owner(&caller) {
+        Ok(owner) => owner,
+        Err(error) => return ApiResponse::from_err(&error),
+    };
+    if let Err(error) = state.sandbox.require_conversation(owner, &id) {
+        return ApiResponse::from_err(&error);
+    }
+    ApiResponse::from_result(
+        state
+            .manager
+            .event_kernel
+            .assistant
+            .cancel_active(owner)
+            .await,
+    )
+}
+
 pub(super) fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(open))
@@ -147,6 +287,8 @@ pub(super) fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(send))
         .routes(routes!(close))
         .routes(routes!(media))
+        .routes(routes!(events))
+        .routes(routes!(stop))
 }
 
 #[cfg(test)]
@@ -171,13 +313,15 @@ mod tests {
     #[test]
     fn only_registered_chat_operations_are_account_accessible() {
         let (_, spec) = router().split_for_parts();
-        assert_eq!(spec.paths.paths.len(), 4);
+        assert_eq!(spec.paths.paths.len(), 6);
         for (method, path) in [
             (Method::POST, "/api/chat/sessions"),
             (Method::GET, "/api/chat/sessions/a"),
             (Method::DELETE, "/api/chat/sessions/a"),
             (Method::POST, "/api/chat/sessions/a/messages"),
             (Method::GET, "/api/chat/sessions/a/media/b"),
+            (Method::GET, "/api/chat/sessions/a/events"),
+            (Method::POST, "/api/chat/sessions/a/stop"),
         ] {
             assert_eq!(
                 crate::middleware::route_capability(&method, path),

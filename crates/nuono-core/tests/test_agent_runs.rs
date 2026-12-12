@@ -97,6 +97,7 @@ impl AiService for Script {
                 model: response.model,
                 delta_content: response.content,
                 finish_reason: Some("stop".into()),
+                tool_call_deltas: Vec::new(),
             }))
             .unwrap();
             return Ok(rx);

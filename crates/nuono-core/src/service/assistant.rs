@@ -7,7 +7,7 @@ mod retention;
 #[path = "../../tests/unit/service/assistant.rs"]
 mod tests;
 
-use dashmap::DashSet;
+use dashmap::{DashMap, DashSet};
 use nuono_app::{
     agent::{AgentContext, companion_scope_key, input::HistoryMessage},
     assistant::{
@@ -36,7 +36,22 @@ pub struct Assistant {
     maintenance: Arc<DashSet<i64>>,
     foreground_waiting: Arc<DashSet<i64>>,
     privacy_blocked: Arc<DashSet<i64>>,
+    streams: Arc<DashMap<i64, tokio::sync::broadcast::Sender<AssistantStreamEvent>>>,
     journal: super::privacy_journal::PrivacyJournal,
+}
+
+/// 网页对话实时流式事件：用于向当前账号推送增量草稿文本、工具执行进度与结束通知。
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AssistantStreamEvent {
+    Draft {
+        turn_id: String,
+        content: String,
+        active_tools: Vec<String>,
+    },
+    Done {
+        turn_id: String,
+    },
 }
 
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
@@ -123,12 +138,13 @@ fn effective_assistant_settings(
 fn is_direct_sync_identity(platform: &str, namespace: &str) -> bool {
     match platform {
         "onebot" => true,
+        "milky" => namespace.is_empty(),
         "qq_official" => !namespace.is_empty() && !namespace.contains('/'),
         _ => false,
     }
 }
 
-/// 判断入站私聊事件是否满足 OneBot 好友私聊或 QQ 官方 C2C 私聊的同步条件。
+/// 判断入站私聊事件是否满足 OneBot / Milky 好友私聊或 QQ 官方 C2C 私聊的同步条件。
 fn supports_direct_sync(
     event: &nuono_domain::DomainEvent,
     message: &nuono_domain::DomainMessage,
@@ -141,6 +157,15 @@ fn supports_direct_sync(
                 .and_then(serde_json::Value::as_str)
                 == Some("friend")
                 && valid_qq(message.sender.value().as_str())
+        }
+        Platform::Other(name) if name.eq_ignore_ascii_case("milky") => {
+            let is_friend = message
+                .raw
+                .get("message_scene")
+                .or_else(|| message.raw.get("sub_type"))
+                .and_then(serde_json::Value::as_str)
+                == Some("friend");
+            is_friend && valid_qq(message.sender.value().as_str())
         }
         Platform::QqOfficial => !message.sender.value().as_str().trim().is_empty(),
         _ => false,
@@ -163,7 +188,51 @@ impl Assistant {
             maintenance: Arc::new(DashSet::new()),
             foreground_waiting: Arc::new(DashSet::new()),
             privacy_blocked: Arc::new(DashSet::new()),
+            streams: Arc::new(DashMap::new()),
             journal: super::privacy_journal::PrivacyJournal::new(&paths.data),
+        }
+    }
+
+    /// 订阅指定账号的个人助手实时流式事件（供网页对话 SSE 端点消费）。
+    pub fn subscribe_stream(
+        &self,
+        account_id: i64,
+    ) -> tokio::sync::broadcast::Receiver<AssistantStreamEvent> {
+        let sender = self
+            .streams
+            .entry(account_id)
+            .or_insert_with(|| tokio::sync::broadcast::channel(64).0)
+            .clone();
+        sender.subscribe()
+    }
+
+    /// 主动中止当前账号正在进行的助手推理任务，立即中断上游模型流并释放会话锁。
+    pub async fn cancel_active(&self, account_id: i64) -> Result<bool> {
+        let ids = self.db.running_assistant_turn_ids(account_id).await?;
+        let mut cancelled = false;
+        for id in ids {
+            let run_id = nuono_app::assistant::assistant_run_id(account_id, &id);
+            if self.runtime.cancel_run(&run_id).await.is_ok() {
+                cancelled = true;
+            }
+        }
+        Ok(cancelled)
+    }
+
+    fn emit_stream(&self, account_id: i64, event: AssistantStreamEvent) {
+        let remove = if let Some(sender) = self.streams.get(&account_id) {
+            if sender.receiver_count() == 0 {
+                true
+            } else {
+                let _ = sender.send(event);
+                false
+            }
+        } else {
+            false
+        };
+        if remove {
+            self.streams
+                .remove_if(&account_id, |_, sender| sender.receiver_count() == 0);
         }
     }
 
@@ -264,7 +333,7 @@ impl Assistant {
                 "expired"
             } else if !account.available {
                 "authorization_required"
-            } else if account.remaining == 0 {
+            } else if account.daily_limit > 0 && account.remaining == 0 {
                 "exhausted"
             } else {
                 "ready"
@@ -451,8 +520,39 @@ impl Assistant {
                         } else {
                             let personal = service.db.personal_profile(account_id).await?;
                             let context = AgentContext::for_companion_turn(account_id, &receipt).with_personal_profile(&personal);
-                            let task = service.runtime.submit_text(context).await?;
-                            match task { Some(task) => task.await.map(|_| Some(())), None => Ok(None) }
+                            let (progress_tx, mut progress_rx) = tokio::sync::watch::channel(
+                                nuono_app::agent::output::OutputProgress::default(),
+                            );
+                            let stream_service = service.clone();
+                            let stream_turn = receipt.id.clone();
+                            let forwarder = tokio::spawn(async move {
+                                while progress_rx.changed().await.is_ok() {
+                                    let snapshot = progress_rx.borrow_and_update().clone();
+                                    if !snapshot.content.is_empty()
+                                        || !snapshot.active_tools.is_empty()
+                                    {
+                                        stream_service.emit_stream(
+                                            account_id,
+                                            AssistantStreamEvent::Draft {
+                                                turn_id: stream_turn.clone(),
+                                                content: snapshot.content,
+                                                active_tools: snapshot.active_tools,
+                                            },
+                                        );
+                                    }
+                                }
+                            });
+                            let task_result = service
+                                .runtime
+                                .submit_text_with_output(context, progress_tx)
+                                .await;
+                            let run_result = match task_result {
+                                Ok(Some(task)) => task.await.map(|_| Some(())),
+                                Ok(None) => Ok(None),
+                                Err(error) => Err(error),
+                            };
+                            forwarder.abort();
+                            run_result
                         }
                     };
                     tokio::select! {
@@ -483,6 +583,12 @@ impl Assistant {
                 }
                 let fallback = if *stop.borrow() { TurnFailure::Interrupted } else { fallback };
                 let settled = service.settle(account_id, &receipt.id, fallback).await;
+                service.emit_stream(
+                    account_id,
+                    AssistantStreamEvent::Done {
+                        turn_id: receipt.id.clone(),
+                    },
+                );
                 if let Some(turn) = settled.as_ref()
                     && let Some(failure) = turn.failure
                 {
@@ -1296,5 +1402,87 @@ impl Assistant {
         self.deliver_receipt(account_id, &receipt, key, delivery)
             .await;
         None
+    }
+}
+
+#[cfg(test)]
+mod direct_sync_tests {
+    use super::{is_direct_sync_identity, supports_direct_sync};
+    use nuono_domain::{
+        BotIdentity, ConversationRef, DomainEvent, DomainEventKind, DomainMessage, IdentityKind,
+        IdentityRef, IdentityScheme, MessageSegment, Platform,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn milky_direct_sync_identity_and_friend_message_rules() {
+        assert!(is_direct_sync_identity("milky", ""));
+        assert!(!is_direct_sync_identity("milky", "unexpected-ns"));
+        assert!(is_direct_sync_identity("onebot", ""));
+        assert!(is_direct_sync_identity("qq_official", "102000001"));
+        assert!(!is_direct_sync_identity("qq_official", ""));
+
+        let milky = Platform::parse("milky");
+        let bot = BotIdentity::new(
+            "milky-main",
+            IdentityRef::new(
+                milky.clone(),
+                IdentityKind::Bot,
+                IdentityScheme::Native,
+                "100001",
+                None::<String>,
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+        let sender = IdentityRef::new(
+            milky,
+            IdentityKind::User,
+            IdentityScheme::Native,
+            "200002",
+            None::<String>,
+        )
+        .unwrap();
+        let now = chrono::Utc::now();
+        let friend_msg = DomainMessage::new(
+            "friend:200002:10",
+            vec![MessageSegment::text("你好")],
+            sender.clone(),
+            json!({"message_scene": "friend", "peer_id": 200002, "message_seq": 10}),
+        )
+        .unwrap();
+        let friend_event = DomainEvent::new(
+            "friend:200002:10",
+            now,
+            now,
+            bot.clone(),
+            Some(sender.clone()),
+            Some(ConversationRef::direct(sender.clone(), None).unwrap()),
+            DomainEventKind::Message(friend_msg.clone()),
+            json!({}),
+        )
+        .unwrap();
+        assert!(supports_direct_sync(&friend_event, &friend_msg));
+
+        let temp_msg = DomainMessage::new(
+            "temp:200002:11",
+            vec![MessageSegment::text("临时会话")],
+            sender.clone(),
+            json!({"message_scene": "temp", "peer_id": 200002, "message_seq": 11}),
+        )
+        .unwrap();
+        let temp_event = DomainEvent::new(
+            "temp:200002:11",
+            now,
+            now,
+            bot,
+            Some(sender.clone()),
+            Some(ConversationRef::direct(sender, None).unwrap()),
+            DomainEventKind::Message(temp_msg.clone()),
+            json!({}),
+        )
+        .unwrap();
+        assert!(!supports_direct_sync(&temp_event, &temp_msg));
     }
 }

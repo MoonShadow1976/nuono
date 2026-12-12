@@ -37,7 +37,7 @@ pub use nuono_storage::conversation_store;
 
 pub use ai::{
     AiConfig, AiError, AiService, ChatMessage, ChatRequest, ChatResponse, ChatTool, ChatToolCall,
-    ConversationManager, OpenAiCompatibleProvider, ProviderType, parse_provider_type,
+    OpenAiCompatibleProvider, ProviderType, parse_provider_type,
 };
 
 pub use agent::{

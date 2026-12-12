@@ -64,6 +64,7 @@ fn chunk(text: &str, finished: bool) -> std::result::Result<ChatStreamChunk, AiE
         model: "test".into(),
         delta_content: text.into(),
         finish_reason: finished.then(|| "stop".into()),
+        tool_call_deltas: Vec::new(),
     })
 }
 fn fixture(
@@ -236,4 +237,127 @@ async fn cancellation_closes_the_provider_receiver_and_releases_its_model_permit
     );
     assert_eq!(runtime.resources.models.available_permits(), baseline);
     assert!(!rx.borrow().complete);
+}
+
+#[tokio::test]
+async fn web_assistant_streams_with_web_search_tool_and_reports_active_tools() {
+    struct MockWebSearch;
+    #[async_trait::async_trait]
+    impl AgentTool for MockWebSearch {
+        fn name(&self) -> &str {
+            "web.search"
+        }
+        fn description(&self) -> &str {
+            "mock web search"
+        }
+        async fn call(&self, _: AgentToolContext, input: Value) -> Result<Value> {
+            Ok(json!({ "query": input["query"], "results": ["Nuono 实时新闻"] }))
+        }
+    }
+
+    struct ToolStreamProvider {
+        round: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl AiService for ToolStreamProvider {
+        async fn chat(&self, _: ChatRequest) -> std::result::Result<ChatResponse, AiError> {
+            Err(AiError::Other("web assistant should stream".into()))
+        }
+        async fn chat_stream(
+            &self,
+            request: ChatRequest,
+        ) -> std::result::Result<
+            tokio::sync::mpsc::Receiver<std::result::Result<ChatStreamChunk, AiError>>,
+            AiError,
+        > {
+            let round = self.round.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                request.tools.iter().any(|tool| tool.name == "web.search"),
+                "web.search must be exposed to web assistant when web search is enabled"
+            );
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            if round == 0 {
+                tx.try_send(Ok(ChatStreamChunk {
+                    id: "r0".into(),
+                    model: "test".into(),
+                    delta_content: String::new(),
+                    finish_reason: Some("tool_calls".into()),
+                    tool_call_deltas: vec![crate::ai::ChatStreamToolCallDelta {
+                        index: 0,
+                        id: Some("call_web_1".into()),
+                        name: Some("web.search".into()),
+                        arguments_delta: r#"{"query":"今日新闻"}"#.into(),
+                    }],
+                }))
+                .unwrap();
+            } else {
+                tx.try_send(Ok(ChatStreamChunk {
+                    id: "r1".into(),
+                    model: "test".into(),
+                    delta_content: "已检索到".into(),
+                    finish_reason: None,
+                    tool_call_deltas: Vec::new(),
+                }))
+                .unwrap();
+                tx.try_send(Ok(ChatStreamChunk {
+                    id: "r1".into(),
+                    model: "test".into(),
+                    delta_content: " Nuono 实时新闻".into(),
+                    finish_reason: Some("stop".into()),
+                    tool_call_deltas: Vec::new(),
+                }))
+                .unwrap();
+            }
+            Ok(rx)
+        }
+        fn service_name(&self) -> &str {
+            "tool-stream-fixture"
+        }
+    }
+    struct ToolStreamFactory(Arc<ToolStreamProvider>);
+    impl ModelProviderFactory for ToolStreamFactory {
+        fn create(&self, _: &AiConfig) -> std::result::Result<Arc<dyn AiService>, AiError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let mut cfg = Config::default();
+    {
+        let ai = cfg.0.get_mut().unwrap();
+        ai.assistant.enabled = true;
+        ai.agent_autonomy = "reply_only".into();
+        ai.web.search.enabled = true;
+    }
+    let tools = ToolRegistry::new();
+    tools.register(MockWebSearch).unwrap();
+    let provider = Arc::new(ToolStreamProvider {
+        round: AtomicUsize::new(0),
+    });
+    let runtime = AgentRuntime::with_ports(
+        Arc::new(Store::default()),
+        Arc::new(cfg),
+        Arc::new(ToolStreamFactory(provider.clone())),
+        Arc::new(tools),
+    );
+    let mut ctx = AgentContext::for_account_chat(
+        "assistant",
+        7,
+        "帮我查查今日新闻".into(),
+        "你是个人助手".into(),
+    );
+    ctx.account_chat.as_mut().unwrap().assistant = true;
+
+    let (tx, rx) = tokio::sync::watch::channel(OutputProgress::default());
+    let task = runtime
+        .submit_text_with_output(ctx, tx)
+        .await
+        .unwrap()
+        .unwrap();
+    let reply = task.await.unwrap();
+    assert_eq!(reply.content, "已检索到 Nuono 实时新闻");
+    assert_eq!(provider.round.load(Ordering::SeqCst), 2);
+    assert!(rx.borrow().complete);
+    assert_eq!(rx.borrow().content, "已检索到 Nuono 实时新闻");
+    assert!(rx.borrow().active_tools.is_empty());
+    runtime.wait_for_idle().await.unwrap();
 }

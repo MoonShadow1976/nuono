@@ -25,7 +25,7 @@ impl Default for AssistantSettings {
             enabled: false,
             require_grant: false,
             allow_user_custom_cards: false,
-            daily_limit: 30,
+            daily_limit: 0,
             raw_retention_days: 7,
             qq_bot_id: None,
             qq_instance_id: None,
@@ -40,9 +40,9 @@ impl AssistantSettings {
                 "完整聊天保留天数应在 1–365 之间".into(),
             ));
         }
-        if !(1..=MAX_DAILY_LIMIT).contains(&self.daily_limit) {
+        if self.daily_limit > MAX_DAILY_LIMIT {
             return Err(NuonoError::Validation(
-                "助手每日额度须为 1 至 500 条".into(),
+                "助手每日额度须为 0 至 500 条（0 表示不限制）".into(),
             ));
         }
         if self.qq_bot_id.as_deref().is_some_and(|id| !valid_qq(id))
@@ -64,16 +64,21 @@ impl AssistantSettings {
         Some((bot, self.qq_instance_id.as_deref().unwrap_or(bot)))
     }
 
-    pub fn effective_limit(&self, grant: Option<(DateTime<Utc>, u32)>, now: DateTime<Utc>) -> u32 {
+    /// 计算当前生效的每日消息额度：`None` 表示无权使用，`Some(0)` 表示不限条数，`Some(n)` 表示每日上限 `n` 条。
+    pub fn effective_limit(
+        &self,
+        grant: Option<(DateTime<Utc>, u32)>,
+        now: DateTime<Utc>,
+    ) -> Option<u32> {
         if !self.enabled || !crate::plugin_extensions::assistant_available() {
-            return 0;
+            return None;
         }
         if self.require_grant || crate::entitlement::requires_assistant_grant() {
             return grant
                 .filter(|(until, _)| *until > now)
-                .map_or(0, |(_, limit)| limit);
+                .map(|(_, limit)| limit);
         }
-        self.daily_limit
+        Some(self.daily_limit)
     }
 }
 
@@ -186,5 +191,28 @@ impl AssistantGrant {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_assistant_daily_limit_is_unlimited() {
+        let mut settings = AssistantSettings::default();
+        assert_eq!(settings.daily_limit, 0);
+        assert!(settings.validate().is_ok());
+        assert_eq!(settings.effective_limit(None, Utc::now()), None);
+
+        settings.enabled = true;
+        assert_eq!(settings.effective_limit(None, Utc::now()), Some(0));
+
+        settings.daily_limit = 20;
+        assert!(settings.validate().is_ok());
+        assert_eq!(settings.effective_limit(None, Utc::now()), Some(20));
+
+        settings.daily_limit = MAX_DAILY_LIMIT + 1;
+        assert!(settings.validate().is_err());
     }
 }

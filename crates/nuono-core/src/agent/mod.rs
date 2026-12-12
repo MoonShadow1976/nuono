@@ -167,9 +167,6 @@ impl AgentRuntime {
     pub fn notify_activity(&self) {
         self.inner.notify_activity();
     }
-    pub fn autonomy_level(&self) -> AutonomyLevel {
-        self.inner.autonomy_level()
-    }
 
     pub fn tool_registry(&self) -> Arc<ToolRegistry> {
         self.inner.tool_registry()

@@ -29,6 +29,7 @@ pub async fn rename_group(db: &Database, id: i64, display_name: &str) -> Result<
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedGroupPlatform {
     OneBot,
+    Milky,
     QqOfficial,
 }
 
@@ -40,7 +41,7 @@ pub struct ManagedGroupTarget {
     pub namespace: String,
 }
 
-/// 校验群对象是否支持平台级群管理（OneBot 原生群或 QQ 官方群）并提取平台路由目标。
+/// 校验群对象是否支持平台级群管理（OneBot / Milky 原生群或 QQ 官方群）并提取平台路由目标。
 pub async fn managed_group_target(db: &Database, id: i64) -> Result<ManagedGroupTarget> {
     let group = db
         .group_by_id(id)
@@ -52,6 +53,9 @@ pub async fn managed_group_target(db: &Database, id: i64) -> Result<ManagedGroup
     let platform = match group.platform.as_str() {
         "onebot" if group.namespace.is_empty() && group.conversation_kind == "group:native" => {
             ManagedGroupPlatform::OneBot
+        }
+        "milky" if group.namespace.is_empty() && group.conversation_kind == "group:native" => {
+            ManagedGroupPlatform::Milky
         }
         "qq_official"
             if matches!(
@@ -241,6 +245,189 @@ pub async fn sync_groups_from_bot(
     db.replace_bot_groups("onebot", &self_id.to_string(), &synced_group_ids)
         .await?;
     Ok(summary)
+}
+
+/// 通过 Milky 适配器全量拉取群列表并同步群名称与机器人归属。
+pub async fn sync_milky_groups(
+    db: &Database,
+    router: &RuntimeActionRouter,
+    route: &RuntimeBotRoute,
+) -> Result<GroupSyncSummary> {
+    let resp = router
+        .call(
+            route,
+            json!({
+                "action": "get_group_list",
+                "params": { "no_cache": true }
+            }),
+        )
+        .await?;
+    let groups = resp
+        .as_array()
+        .or_else(|| resp.get("groups").and_then(Value::as_array))
+        .ok_or_else(|| NuonoError::Platform("Milky get_group_list 返回格式错误".into()))?;
+    let mut summary = GroupSyncSummary {
+        reported: groups.len(),
+        ..Default::default()
+    };
+    let mut synced_group_ids = Vec::with_capacity(groups.len());
+    let mut last_error: Option<NuonoError> = None;
+    for group in groups {
+        match db.upsert_synced_group_for_platform("milky", group).await {
+            Ok((group_id, created)) => {
+                synced_group_ids.push(group_id);
+                if created {
+                    summary.created += 1;
+                } else {
+                    summary.updated += 1;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    bot_id = %route.bot_self_id,
+                    group_id = ?group.get("group_id"),
+                    %error,
+                    "同步单个 Milky 群记录失败，跳过该群"
+                );
+                last_error = Some(error);
+            }
+        }
+    }
+    if synced_group_ids.is_empty()
+        && !groups.is_empty()
+        && let Some(error) = last_error
+    {
+        return Err(error);
+    }
+    db.replace_bot_groups("milky", &route.bot_self_id, &synced_group_ids)
+        .await?;
+    Ok(summary)
+}
+
+pub async fn get_milky_group_info(
+    router: &RuntimeActionRouter,
+    route: &RuntimeBotRoute,
+    group_id: &str,
+) -> Result<GroupPlatformInfo> {
+    let gid = group_id
+        .parse::<i64>()
+        .map_err(|_| NuonoError::InvalidInput("群号格式错误".into()))?;
+    let resp = router
+        .call(
+            route,
+            json!({
+                "action": "get_group_info",
+                "params": { "group_id": gid, "no_cache": true }
+            }),
+        )
+        .await?;
+    let info_obj = resp.get("group").unwrap_or(&resp);
+    Ok(parse_platform_group_info(info_obj))
+}
+
+pub async fn get_milky_group_members(
+    router: &RuntimeActionRouter,
+    route: &RuntimeBotRoute,
+    group_id: &str,
+) -> Result<Vec<Value>> {
+    let gid = group_id
+        .parse::<i64>()
+        .map_err(|_| NuonoError::InvalidInput("群号格式错误".into()))?;
+    let resp = router
+        .call(
+            route,
+            json!({
+                "action": "get_group_member_list",
+                "params": { "group_id": gid, "no_cache": true }
+            }),
+        )
+        .await?;
+    Ok(resp
+        .as_array()
+        .or_else(|| resp.get("members").and_then(Value::as_array))
+        .cloned()
+        .unwrap_or_default())
+}
+
+pub async fn send_milky_group_message(
+    router: &RuntimeActionRouter,
+    route: &RuntimeBotRoute,
+    group_id: &str,
+    content: &str,
+) -> Result<()> {
+    let gid = group_id
+        .parse::<i64>()
+        .map_err(|_| NuonoError::InvalidInput("群号格式错误".into()))?;
+    let _ = router
+        .call(
+            route,
+            json!({
+                "action": "send_group_msg",
+                "params": {
+                    "group_id": gid,
+                    "message": [{"type": "text", "data": {"text": content}}]
+                }
+            }),
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn set_milky_group_ban(
+    router: &RuntimeActionRouter,
+    route: &RuntimeBotRoute,
+    group_id: &str,
+    user_id: &str,
+    duration_secs: u64,
+) -> Result<()> {
+    let gid = group_id
+        .parse::<i64>()
+        .map_err(|_| NuonoError::InvalidInput("群号格式错误".into()))?;
+    let uid = user_id
+        .parse::<i64>()
+        .map_err(|_| NuonoError::InvalidInput("用户 ID 格式错误".into()))?;
+    let _ = router
+        .call(
+            route,
+            json!({
+                "action": "set_group_ban",
+                "params": {
+                    "group_id": gid,
+                    "user_id": uid,
+                    "duration": duration_secs
+                }
+            }),
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn set_milky_group_kick(
+    router: &RuntimeActionRouter,
+    route: &RuntimeBotRoute,
+    group_id: &str,
+    user_id: &str,
+) -> Result<()> {
+    let gid = group_id
+        .parse::<i64>()
+        .map_err(|_| NuonoError::InvalidInput("群号格式错误".into()))?;
+    let uid = user_id
+        .parse::<i64>()
+        .map_err(|_| NuonoError::InvalidInput("用户 ID 格式错误".into()))?;
+    let _ = router
+        .call(
+            route,
+            json!({
+                "action": "set_group_kick",
+                "params": {
+                    "group_id": gid,
+                    "user_id": uid,
+                    "reject_add_request": false
+                }
+            }),
+        )
+        .await?;
+    Ok(())
 }
 
 /// 逐群调用 QQ 官方 `GET /v2/groups/{group_openid}/info` 同步群名称；遇到 11253 白名单错误立即终止并返回清晰提示。

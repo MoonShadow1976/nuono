@@ -43,6 +43,7 @@ fn task(
     Box::pin(async move {
         tx.send_replace(OutputProgress {
             content: text.clone(),
+            active_tools: Vec::new(),
             complete,
         });
         tokio::time::sleep(delay).await;

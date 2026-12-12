@@ -47,11 +47,10 @@ pub(super) struct AgentToolCall {
     pub(super) input: Value,
 }
 
-/// 框架级 Agent runtime，是 AI 回复、路由、记忆和工具审批的编排边界。
+/// 框架级 Agent 运行时，是 AI 回复、路由、记忆和工具审批的统一编排边界。
 ///
-/// 构造函数默认使用 `ReplyOnly` 工具集；实际自主等级在每次请求时从当前配置读取，避免
-/// 热更新后仍使用旧策略。数据库负责会话、策略、审批和审计持久化，事件管线只消费最终
-/// action，不直接承载这些安全决策。
+/// 实际自治等级在每次请求时从当前运行配置实时读取，确保热更新后立即生效。数据库负责
+/// 会话、策略、审批和审计持久化，事件管线只消费最终动作，不直接承载安全决策。
 #[derive(Clone)]
 pub struct AgentRuntime {
     pub(super) db: Arc<dyn AgentStore>,
@@ -59,7 +58,6 @@ pub struct AgentRuntime {
     pub(super) providers: Arc<dyn ModelProviderFactory>,
     pub(super) memory_embeddings: Option<Arc<dyn nuono_ai::embedding::EmbeddingPort>>,
     pub(super) semantic_memory: Arc<super::semantic_memory::SemanticMemoryState>,
-    autonomy_level: AutonomyLevel,
     pub(super) tool_registry: Arc<ToolRegistry>,
     pub(super) runs: super::run::ActiveRuns,
     pub(super) lifecycle: Arc<super::lifecycle::AgentLifecycle>,
@@ -119,7 +117,6 @@ impl AgentRuntime {
             providers,
             memory_embeddings: None,
             semantic_memory: Default::default(),
-            autonomy_level: AutonomyLevel::ReplyOnly,
             tool_registry,
             runs: Default::default(),
             lifecycle: Default::default(),
@@ -146,10 +143,6 @@ impl AgentRuntime {
     ) -> Self {
         self.memory_embeddings = Some(embeddings);
         self
-    }
-
-    pub fn autonomy_level(&self) -> AutonomyLevel {
-        self.autonomy_level
     }
 
     pub fn tool_registry(&self) -> Arc<ToolRegistry> {
@@ -532,10 +525,8 @@ impl AgentRuntime {
         progress: &tokio::sync::watch::Sender<super::output::OutputProgress>,
     ) -> Result<ChatResponse, crate::ai::AiError> {
         use super::output::{MAX_OUTPUT_BYTES, OutputProgress};
-        use crate::ai::{AiError, UsageInfo};
-        if !request.tools.is_empty() {
-            return Err(AiError::Other("工具请求不能使用文本流式通道".into()));
-        }
+        use crate::ai::{AiError, ChatToolCall, UsageInfo};
+        let allow_tools = !request.tools.is_empty();
         let prompt_tokens = request
             .messages
             .iter()
@@ -557,6 +548,8 @@ impl AgentRuntime {
             tool_calls: Vec::new(),
             continuation: Vec::new(),
         };
+        let mut pending_tools: std::collections::BTreeMap<usize, (Option<String>, String, String)> =
+            std::collections::BTreeMap::new();
         while let Some(chunk) = receiver.recv().await {
             let chunk = chunk?;
             if response
@@ -567,7 +560,9 @@ impl AgentRuntime {
             {
                 return Err(AiError::Other("流式回复超过 64 KiB".into()));
             }
-            if response.finish_reason.is_some() && !chunk.delta_content.is_empty() {
+            if response.finish_reason.is_some()
+                && (!chunk.delta_content.is_empty() || !chunk.tool_call_deltas.is_empty())
+            {
                 return Err(AiError::ResponseParseFailed(
                     "模型在结束标记后继续输出".into(),
                 ));
@@ -578,11 +573,31 @@ impl AgentRuntime {
             if !chunk.model.is_empty() {
                 response.model = chunk.model;
             }
+            for delta in chunk.tool_call_deltas {
+                if !allow_tools {
+                    return Err(AiError::Other("模型文本流被中止或返回了工具调用".into()));
+                }
+                let entry = pending_tools
+                    .entry(delta.index)
+                    .or_insert_with(|| (None, String::new(), String::new()));
+                if let Some(id) = delta.id.filter(|v| !v.is_empty()) {
+                    entry.0 = Some(id);
+                }
+                if let Some(name) = delta.name.filter(|v| !v.is_empty()) {
+                    entry.1.push_str(&name);
+                }
+                if !delta.arguments_delta.is_empty() {
+                    if entry.2.len().saturating_add(delta.arguments_delta.len()) > MAX_OUTPUT_BYTES
+                    {
+                        return Err(AiError::Other("流式工具参数超过 64 KiB".into()));
+                    }
+                    entry.2.push_str(&delta.arguments_delta);
+                }
+            }
             if let Some(reason) = chunk.finish_reason {
-                if matches!(
-                    reason.as_str(),
-                    "tool_calls" | "function_call" | "content_filter"
-                ) {
+                if reason == "content_filter"
+                    || (!allow_tools && matches!(reason.as_str(), "tool_calls" | "function_call"))
+                {
                     return Err(AiError::Other("模型文本流被中止或返回了工具调用".into()));
                 }
                 response.finish_reason = Some(reason);
@@ -591,11 +606,31 @@ impl AgentRuntime {
                 response.content.push_str(&chunk.delta_content);
                 progress.send_replace(OutputProgress {
                     content: response.content.clone(),
+                    active_tools: Vec::new(),
                     complete: false,
                 });
             }
         }
-        if response.finish_reason.is_none() || response.content.trim().is_empty() {
+        for (_, (id, name, raw_args)) in pending_tools {
+            if name.trim().is_empty() {
+                continue;
+            }
+            let trimmed = raw_args.trim();
+            let arguments = if trimmed.is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_str(trimmed)
+                    .unwrap_or_else(|_| serde_json::json!({ "raw_arguments": trimmed }))
+            };
+            response.tool_calls.push(ChatToolCall {
+                id,
+                name,
+                arguments,
+            });
+        }
+        if response.finish_reason.is_none()
+            || (response.content.trim().is_empty() && response.tool_calls.is_empty())
+        {
             return Err(AiError::ResponseParseFailed("模型文本流未完整结束".into()));
         }
         // 当前流式分块结构未携带 token 用量统计；此处按字符保守估算以供运行预算扣减，实际账单用量由模型提供方层记录。
@@ -604,10 +639,13 @@ impl AgentRuntime {
             .min(u32::MAX as usize) as u32;
         response.usage.total_tokens =
             prompt_tokens.saturating_add(response.usage.completion_tokens);
-        progress.send_replace(OutputProgress {
-            content: response.content.clone(),
-            complete: true,
-        });
+        if response.tool_calls.is_empty() {
+            progress.send_replace(OutputProgress {
+                content: response.content.clone(),
+                active_tools: Vec::new(),
+                complete: true,
+            });
+        }
         Ok(response)
     }
 

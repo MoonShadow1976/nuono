@@ -23,14 +23,18 @@ pub struct GroupIdentity {
 }
 
 impl GroupIdentity {
-    pub fn onebot(native: &str) -> Self {
+    pub fn native_group(platform: &str, native: &str) -> Self {
         Self {
-            platform: "onebot".into(),
+            platform: platform.into(),
             namespace: String::new(),
             conversation_kind: "group:native".into(),
             native_parent_id: String::new(),
             native_group_id: native.into(),
         }
+    }
+
+    pub fn onebot(native: &str) -> Self {
+        Self::native_group("onebot", native)
     }
 
     pub fn from_conversation(conversation: &ConversationRef) -> Result<Option<Self>> {
@@ -153,11 +157,13 @@ impl Database {
         .await
     }
 
+    pub async fn group_for_identity(&self, identity: &GroupIdentity) -> Result<Option<Group>> {
+        Ok(identity.query().one(self.orm()).await?)
+    }
+
     pub async fn group_for_onebot(&self, native: &str) -> Result<Option<Group>> {
-        Ok(GroupIdentity::onebot(native)
-            .query()
-            .one(self.orm())
-            .await?)
+        self.group_for_identity(&GroupIdentity::onebot(native))
+            .await
     }
     pub async fn is_conversation_enabled(&self, conversation: &ConversationRef) -> Result<bool> {
         self.is_conversation_enabled_with_context(conversation, "", None)

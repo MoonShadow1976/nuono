@@ -1405,11 +1405,28 @@ impl AgentRuntime {
                     let remaining = limits.timeout.saturating_sub(
                         Duration::from_millis(previously_active).saturating_add(started.elapsed()),
                     );
+                    let autonomy =
+                        effective_run_autonomy(&state.context, state.child_scope.as_ref(), &cfg);
+                    if let Some(tx) = progress {
+                        let active_tools = wave.iter().map(|(call, _)| call.name.clone()).collect();
+                        tx.send_replace(super::output::OutputProgress {
+                            content: String::new(),
+                            active_tools,
+                            complete: false,
+                        });
+                    }
                     let result = tokio::select! {
                         biased;
                         _ = cancel.changed() => { continue; }
-                        result = tokio::time::timeout(remaining, execute_tool_wave(&service, &state.context, cfg.agent_autonomy_level(), &run.id, wave)) => result,
+                        result = tokio::time::timeout(remaining, execute_tool_wave(&service, &state.context, autonomy, &run.id, wave)) => result,
                     };
+                    if let Some(tx) = progress {
+                        tx.send_replace(super::output::OutputProgress {
+                            content: String::new(),
+                            active_tools: Vec::new(),
+                            complete: false,
+                        });
+                    }
                     state.active_ms = previously_active
                         .saturating_add(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
                     let Ok(executions) = result else {
@@ -1504,19 +1521,16 @@ impl AgentRuntime {
                 trim_history_images(&mut state.messages);
                 trim_tool_images(&mut state.messages);
                 let ai_cfg = cfg.model_config();
-                let autonomy = if state.context.account_chat.is_some() {
-                    AutonomyLevel::ReplyOnly
-                } else {
-                    state
-                        .child_scope
-                        .as_ref()
-                        .map(|scope| scope.autonomy.min(cfg.agent_autonomy_level()))
-                        .unwrap_or_else(|| cfg.agent_autonomy_level())
-                };
+                let autonomy =
+                    effective_run_autonomy(&state.context, state.child_scope.as_ref(), &cfg);
+                let web_only = assistant_web_only(&state.context, &cfg);
                 let mut tools = self
                     .tool_registry
                     .chat_tools_with_memory(autonomy, cfg.agent_memory_enabled)
                     .into_iter()
+                    .filter(|tool| {
+                        !web_only || matches!(tool.name.as_str(), "web.search" | "web.fetch")
+                    })
                     .filter(|tool| policy.allows_tool(&tool.name))
                     .filter(|tool| cfg.web.allows_tool(&tool.name))
                     .filter(|tool| {
@@ -1535,6 +1549,7 @@ impl AgentRuntime {
                     })
                     .collect::<Vec<_>>();
                 if run.parent_id.is_none()
+                    && state.context.account_chat.is_none()
                     && autonomy != AutonomyLevel::ReplyOnly
                     && policy.allows_tool(DELEGATE_TOOL)
                 {
@@ -1556,10 +1571,15 @@ impl AgentRuntime {
                         ),
                     )
                     .with_tools(tools);
+                let is_web_assistant = state
+                    .context
+                    .account_chat
+                    .as_ref()
+                    .is_some_and(|chat| chat.assistant);
                 let output = progress.filter(|_| {
-                    autonomy == AutonomyLevel::ReplyOnly
-                        && state.rounds == 0
-                        && run.parent_id.is_none()
+                    run.parent_id.is_none()
+                        && (is_web_assistant
+                            || (autonomy == AutonomyLevel::ReplyOnly && state.rounds == 0))
                 });
                 let mut usage_ai_cfg = ai_cfg.clone();
                 usage_ai_cfg
@@ -1677,7 +1697,13 @@ impl AgentRuntime {
                         .finish_run(&mut run, &mut state, "completed", response.content)
                         .await;
                 }
-                if autonomy == AutonomyLevel::ReplyOnly {
+                if autonomy == AutonomyLevel::ReplyOnly
+                    || (web_only
+                        && response
+                            .tool_calls
+                            .iter()
+                            .any(|call| !matches!(call.name.as_str(), "web.search" | "web.fetch")))
+                {
                     return self
                         .finish_run(
                             &mut run,
@@ -1726,4 +1752,41 @@ fn history_session(run: &AgentRunRecord, state: &Checkpoint) -> String {
     } else {
         state.context.session_id()
     }
+}
+
+/// 解析本次推理与工具执行生效的自治等级：
+/// - 网页对话与个人助手上限为 `LowRiskTools`；若管理员已显式开启联网能力，即使默认自治等级为 `ReplyOnly`，
+///   也会仅针对联网工具（`web.search` / `web.fetch`）放开只读调用。
+/// - 第三方插件发起的账号对话保持 `ReplyOnly` 隔离。
+fn effective_run_autonomy(
+    ctx: &AgentContext,
+    child_scope: Option<&super::children::ChildScope>,
+    cfg: &crate::settings::AIConfig,
+) -> AutonomyLevel {
+    if let Some(chat) = &ctx.account_chat {
+        if chat.assistant {
+            let capped = cfg.agent_autonomy_level().min(AutonomyLevel::LowRiskTools);
+            if capped == AutonomyLevel::ReplyOnly
+                && (cfg.web.search.enabled || cfg.web.fetch.enabled)
+            {
+                AutonomyLevel::LowRiskTools
+            } else {
+                capped
+            }
+        } else {
+            AutonomyLevel::ReplyOnly
+        }
+    } else {
+        child_scope
+            .map(|scope| scope.autonomy.min(cfg.agent_autonomy_level()))
+            .unwrap_or_else(|| cfg.agent_autonomy_level())
+    }
+}
+
+/// 当网页对话因开启联网能力而获得只读工具权限，但全局自治等级仍为 `ReplyOnly` 时，
+/// 仅暴露并放行 `web.search` / `web.fetch`，不放开其他低风险工具。
+fn assistant_web_only(ctx: &AgentContext, cfg: &crate::settings::AIConfig) -> bool {
+    ctx.account_chat.as_ref().is_some_and(|chat| chat.assistant)
+        && cfg.agent_autonomy_level() == AutonomyLevel::ReplyOnly
+        && (cfg.web.search.enabled || cfg.web.fetch.enabled)
 }

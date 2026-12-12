@@ -119,6 +119,21 @@ struct SessionState {
     jobs: HashMap<String, tokio::task::AbortHandle>,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum SessionStreamEvent {
+    Message {
+        message: SandboxMessage,
+        processing: usize,
+        cursor: u64,
+    },
+    Status {
+        processing: usize,
+        cursor: u64,
+    },
+    Closed,
+}
+
 pub(crate) struct Session {
     id: String,
     owner: i64,
@@ -131,6 +146,7 @@ pub(crate) struct Session {
     generation: AtomicU64,
     closed: AtomicBool,
     slots: Arc<tokio::sync::Semaphore>,
+    events: tokio::sync::broadcast::Sender<SessionStreamEvent>,
     state: Mutex<SessionState>,
 }
 
@@ -168,6 +184,7 @@ impl Session {
             generation: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_PROCESSING)),
+            events: tokio::sync::broadcast::channel(128).0,
             state: Mutex::new(SessionState {
                 touched_at: Instant::now(),
                 next_seq: 1,
@@ -217,15 +234,16 @@ impl Session {
         if direction == "outgoing" {
             state.outgoing_count += 1;
         }
+        let message = SandboxMessage {
+            seq,
+            id: id.clone(),
+            direction: direction.into(),
+            segments,
+            action,
+            error,
+        };
         state.history.push_back(HistoryEntry {
-            message: SandboxMessage {
-                seq,
-                id: id.clone(),
-                direction: direction.into(),
-                segments,
-                action,
-                error,
-            },
+            message: message.clone(),
             media,
         });
         while state.history.len() > MAX_MESSAGES {
@@ -237,6 +255,14 @@ impl Session {
                 }
             }
         }
+        let processing = state.jobs.len();
+        let cursor = state.next_seq - 1;
+        drop(state);
+        let _ = self.events.send(SessionStreamEvent::Message {
+            message,
+            processing,
+            cursor,
+        });
         Ok(MessageReceipt { id, seq })
     }
 
@@ -362,6 +388,8 @@ impl Session {
         state.media.clear();
         state.media_bytes = 0;
         state.history.clear();
+        drop(state);
+        let _ = self.events.send(SessionStreamEvent::Closed);
     }
 }
 
@@ -503,6 +531,21 @@ impl SandboxManager {
 
     pub(crate) fn snapshot(&self, owner: i64, id: &str, after: u64) -> Result<SessionSnapshot> {
         self.get(owner, id)?.snapshot(after)
+    }
+
+    pub(crate) fn subscribe(
+        &self,
+        owner: i64,
+        id: &str,
+        after: u64,
+    ) -> Result<(
+        SessionSnapshot,
+        tokio::sync::broadcast::Receiver<SessionStreamEvent>,
+    )> {
+        let session = self.get(owner, id)?;
+        let rx = session.events.subscribe();
+        let snapshot = session.snapshot(after)?;
+        Ok((snapshot, rx))
     }
 
     pub(crate) fn require_conversation(&self, owner: i64, id: &str) -> Result<()> {
@@ -680,7 +723,14 @@ impl SandboxManager {
                     );
                 }
             }
-            job_session.state().jobs.remove(&job_id);
+            let (processing, cursor) = {
+                let mut state = job_session.state();
+                state.jobs.remove(&job_id);
+                (state.jobs.len(), state.next_seq - 1)
+            };
+            let _ = job_session
+                .events
+                .send(SessionStreamEvent::Status { processing, cursor });
         });
         let mut state = session.state();
         if let Err(error) = session.ensure_open() {
@@ -688,7 +738,12 @@ impl SandboxManager {
             return Err(error);
         }
         state.jobs.insert(receipt.id.clone(), task.abort_handle());
+        let processing = state.jobs.len();
+        let cursor = state.next_seq - 1;
         drop(state);
+        let _ = session
+            .events
+            .send(SessionStreamEvent::Status { processing, cursor });
         let _ = start_tx.send(());
         Ok(receipt)
     }

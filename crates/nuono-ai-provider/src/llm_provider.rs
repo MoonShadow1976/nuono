@@ -16,16 +16,14 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 use nuono_ai::{
-    AiConfig, AiError, AiService, ChatRequest, ChatResponse, ChatStreamChunk, ChatToolCall,
-    MessageRole, UsageInfo,
+    AiConfig, AiError, AiService, ChatRequest, ChatResponse, ChatStreamChunk,
+    ChatStreamToolCallDelta, ChatToolCall, MessageRole, UsageInfo,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderType {
     OpenAiCompatible,
     Responses,
-    Anthropic,
-    Gemini,
 }
 
 impl ProviderType {
@@ -33,8 +31,6 @@ impl ProviderType {
         match self {
             ProviderType::OpenAiCompatible => "openai_compatible",
             ProviderType::Responses => "responses",
-            ProviderType::Anthropic => "anthropic",
-            ProviderType::Gemini => "gemini",
         }
     }
 }
@@ -48,8 +44,6 @@ impl std::fmt::Display for ProviderType {
 pub fn parse_provider_type(s: &str) -> ProviderType {
     match s {
         "responses" => ProviderType::Responses,
-        "anthropic" => ProviderType::Anthropic,
-        "gemini" => ProviderType::Gemini,
         _ => ProviderType::OpenAiCompatible,
     }
 }
@@ -72,15 +66,6 @@ impl OpenAiCompatibleProvider {
         base_url: &str,
         provider_type: ProviderType,
     ) -> Result<Self, AiError> {
-        if !matches!(
-            provider_type,
-            ProviderType::OpenAiCompatible | ProviderType::Responses
-        ) {
-            return Err(AiError::Other(format!(
-                "provider type {provider_type} is not supported by OpenAiCompatibleProvider yet"
-            )));
-        }
-
         let api_key = api_key.as_ref().to_string();
         if api_key.is_empty() {
             return Err(AiError::InvalidApiKey);
@@ -188,22 +173,6 @@ impl OpenAiCompatibleProvider {
             ProviderType::OpenAiCompatible,
         )
         .map(|p| p.model("llama3"))
-    }
-
-    pub fn anthropic(api_key: impl AsRef<str>) -> Result<Self, AiError> {
-        Self::new(
-            api_key,
-            "https://api.anthropic.com",
-            ProviderType::Anthropic,
-        )
-    }
-
-    pub fn gemini(api_key: impl AsRef<str>) -> Result<Self, AiError> {
-        Self::new(
-            api_key,
-            "https://generativelanguage.googleapis.com",
-            ProviderType::Gemini,
-        )
     }
 
     fn build_request_body(&self, request: &ChatRequest, stream: bool) -> Result<Value, AiError> {
@@ -393,7 +362,7 @@ impl AiService for OpenAiCompatibleProvider {
         if self.provider_type == ProviderType::Responses {
             return self.responses_stream(request).await;
         }
-        tool_aliases(&request)?;
+        let aliases = tool_aliases(&request)?;
         let model_name = request
             .model
             .clone()
@@ -466,7 +435,7 @@ impl AiService for OpenAiCompatibleProvider {
                     if let Ok(value) = serde_json::from_str::<Value>(data) {
                         attempt.report(crate::usage::chat_usage(&value));
                     }
-                    parse_stream_chunk(data, &model_name)
+                    parse_stream_chunk(data, &model_name, &aliases)
                         .map(|chunk| chunk.map(sse::Event::Chunk).unwrap_or(sse::Event::Ignore))
                 },
                 "Chat Completions 流提前结束",
@@ -820,6 +789,7 @@ fn provider_error(status: u16, body: &str) -> AiError {
 fn parse_stream_chunk(
     data: &str,
     fallback_model: &str,
+    aliases: &HashMap<String, String>,
 ) -> Result<Option<ChatStreamChunk>, AiError> {
     let value: Value =
         serde_json::from_str(data).map_err(|e| AiError::ResponseParseFailed(e.to_string()))?;
@@ -833,11 +803,35 @@ fn parse_stream_chunk(
     let Some(choice) = parsed.choices.first() else {
         return Ok(None);
     };
+    let tool_call_deltas = choice
+        .delta
+        .tool_calls
+        .iter()
+        .map(|delta| {
+            let name = delta
+                .function
+                .as_ref()
+                .and_then(|f| f.name.as_deref())
+                .map(|raw| aliases.get(raw).cloned().unwrap_or_else(|| raw.to_owned()));
+            let arguments_delta = delta
+                .function
+                .as_ref()
+                .and_then(|f| f.arguments.clone())
+                .unwrap_or_default();
+            ChatStreamToolCallDelta {
+                index: delta.index.unwrap_or(0),
+                id: delta.id.clone(),
+                name,
+                arguments_delta,
+            }
+        })
+        .collect();
     Ok(Some(ChatStreamChunk {
         id: parsed.id.unwrap_or_default(),
         model: parsed.model.unwrap_or_else(|| fallback_model.to_string()),
         delta_content: choice.delta.content.clone().unwrap_or_default(),
         finish_reason: choice.finish_reason.clone(),
+        tool_call_deltas,
     }))
 }
 
@@ -942,6 +936,21 @@ struct ChatCompletionStreamChoice {
 #[derive(Debug, Deserialize)]
 struct ChatCompletionDelta {
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<OpenAiStreamToolCallDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamToolCallDelta {
+    index: Option<usize>,
+    id: Option<String>,
+    function: Option<OpenAiStreamFunctionDelta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiStreamFunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1452,9 +1461,12 @@ mod tests {
 
     #[test]
     fn parses_stream_chunk() {
+        let mut aliases = HashMap::new();
+        aliases.insert("web__search".to_string(), "web.search".to_string());
         let chunk = parse_stream_chunk(
             r#"{"id":"1","model":"m","choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#,
             "fallback",
+            &aliases,
         )
         .unwrap()
         .unwrap();
@@ -1463,5 +1475,25 @@ mod tests {
         assert_eq!(chunk.model, "m");
         assert_eq!(chunk.delta_content, "hi");
         assert_eq!(chunk.finish_reason, None);
+        assert!(chunk.tool_call_deltas.is_empty());
+
+        let tool_chunk = parse_stream_chunk(
+            r#"{"id":"2","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"web__search","arguments":"{\"query\":\"nuono\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+            "fallback",
+            &aliases,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tool_chunk.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(tool_chunk.tool_call_deltas.len(), 1);
+        assert_eq!(tool_chunk.tool_call_deltas[0].id.as_deref(), Some("call_1"));
+        assert_eq!(
+            tool_chunk.tool_call_deltas[0].name.as_deref(),
+            Some("web.search")
+        );
+        assert_eq!(
+            tool_chunk.tool_call_deltas[0].arguments_delta,
+            r#"{"query":"nuono"}"#
+        );
     }
 }

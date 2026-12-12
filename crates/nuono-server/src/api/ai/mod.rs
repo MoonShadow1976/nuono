@@ -118,21 +118,24 @@ mod tests {
 
     #[test]
     fn api_key_patch_only_carries_explicit_unmasked_values() {
-        // 显式提交明文 key：进 secrets 补丁（即使与环境变量同值也会落库）。
-        let patch = build_ai_config_patch(payload(serde_json::json!({ "api_key": "sk-live" })));
+        // 显式提交明文密钥时进入密钥补丁（即使与环境变量同值也会落库）。
+        let patch = build_ai_config_patch(payload(serde_json::json!({ "api_key": "sk-live" })))
+            .expect("明文密钥补丁应合法");
         assert_eq!(
             patch.secrets,
             vec![("ai.api_key".to_string(), Some("sk-live".to_string()))]
         );
 
-        // GET 回显打码值原样回传 = 未修改；留空 = 保持不变。两者都不进补丁。
+        // 读取接口回显打码值原样回传表示未修改，留空表示保持不变，两者都不进入补丁。
         let masked =
-            build_ai_config_patch(payload(serde_json::json!({ "api_key": "sk-ab****cd" })));
+            build_ai_config_patch(payload(serde_json::json!({ "api_key": "sk-ab****cd" })))
+                .expect("打码密钥补丁应合法");
         assert!(masked.secrets.is_empty());
-        let empty = build_ai_config_patch(payload(serde_json::json!({ "api_key": "" })));
+        let empty = build_ai_config_patch(payload(serde_json::json!({ "api_key": "" })))
+            .expect("空密钥补丁应合法");
         assert!(empty.secrets.is_empty());
 
-        // api_key 永不进入普通设置树。
+        // 密钥绝不进入普通设置树。
         assert!(!patch.settings.to_string().contains("sk-live"));
     }
 
@@ -145,10 +148,11 @@ mod tests {
             "provider_health_window_events": 1,
             "provider_health_min_attempts": 500,
             "provider_health_max_failure_rate": 2.0,
-            "agent_autonomy": "yolo",
+            "agent_autonomy": "low_risk_tools",
             "agent_allowed_tools": [" A ", "", "B"],
             "judge_model_alias": "  main  "
-        })));
+        })))
+        .expect("合法 AI 配置补丁应构建成功");
         let ai = &patch.settings["ai"];
         assert_eq!(ai["temperature"], serde_json::json!(2.0));
         assert_eq!(ai["max_tokens"], serde_json::json!(1));
@@ -159,16 +163,25 @@ mod tests {
             ai["provider_health_max_failure_rate"],
             serde_json::json!(1.0)
         );
-        assert_eq!(ai["agent_autonomy"], serde_json::json!("reply_only"));
+        assert_eq!(ai["agent_autonomy"], serde_json::json!("low_risk_tools"));
         assert_eq!(ai["agent_allowed_tools"], serde_json::json!(["A", "B"]));
         assert_eq!(ai["judge_model_alias"], serde_json::json!("main"));
         assert!(patch.secrets.is_empty());
     }
 
     #[test]
+    fn ai_patch_rejects_unknown_autonomy_level() {
+        let error = build_ai_config_patch(payload(serde_json::json!({
+            "agent_autonomy": "yolo"
+        })))
+        .expect_err("非法自治等级必须被拒绝");
+        assert!(error.contains("yolo"));
+    }
+
+    #[test]
     fn empty_ai_payload_produces_settings_scoped_empty_patch() {
-        // 空请求 = 无变化：补丁只含空的 ai 节，不改写其他运行设置。
-        let patch = build_ai_config_patch(payload(serde_json::json!({})));
+        // 空请求表示无变化：补丁只含空的 ai 节，不改写其他运行设置。
+        let patch = build_ai_config_patch(payload(serde_json::json!({}))).expect("空补丁应合法");
         assert!(patch.secrets.is_empty());
         assert_eq!(patch.settings, serde_json::json!({ "ai": {} }));
     }
@@ -178,7 +191,8 @@ mod tests {
         for enabled in [false, true] {
             let patch = build_ai_config_patch(payload(serde_json::json!({
                 "agent_memory_enabled": enabled
-            })));
+            })))
+            .expect("记忆开关补丁应合法");
             assert_eq!(
                 patch.settings,
                 serde_json::json!({
@@ -221,7 +235,8 @@ mod tests {
     fn memory_policy_patch_is_explicit_and_preserves_other_ai_settings() {
         let patch = build_ai_config_patch(payload(
             serde_json::json!({"agent_memory_policy":{"organization_enabled":true}}),
-        ));
+        ))
+        .expect("记忆策略补丁应合法");
         assert_eq!(
             patch.settings,
             serde_json::json!({"ai":{"agent_memory_policy":{"organization_enabled":true}}})

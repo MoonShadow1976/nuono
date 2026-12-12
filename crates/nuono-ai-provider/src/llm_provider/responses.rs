@@ -130,7 +130,7 @@ impl OpenAiCompatibleProvider {
         &self,
         request: ChatRequest,
     ) -> Result<tokio::sync::mpsc::Receiver<Result<ChatStreamChunk, AiError>>, AiError> {
-        tool_aliases(&request)?;
+        let aliases = tool_aliases(&request)?;
         let model = request
             .model
             .as_deref()
@@ -181,7 +181,7 @@ impl OpenAiCompatibleProvider {
                     if let Ok(value) = serde_json::from_str::<Value>(data) {
                         attempt.report(crate::usage::responses_usage(&value["response"]));
                     }
-                    parse_event(data, &model)
+                    parse_event(data, &model, &aliases)
                         .map(|chunk| chunk.map(sse::Event::Chunk).unwrap_or(sse::Event::Ignore))
                 },
                 "Responses 流提前结束",
@@ -287,7 +287,11 @@ fn parse_response(
     })
 }
 
-fn parse_event(data: &str, model: &str) -> Result<Option<ChatStreamChunk>, AiError> {
+fn parse_event(
+    data: &str,
+    model: &str,
+    aliases: &HashMap<String, String>,
+) -> Result<Option<ChatStreamChunk>, AiError> {
     let event: Value =
         serde_json::from_str(data).map_err(|e| AiError::ResponseParseFailed(e.to_string()))?;
     let kind = event["type"].as_str().unwrap_or_default();
@@ -304,12 +308,53 @@ fn parse_event(data: &str, model: &str) -> Result<Option<ChatStreamChunk>, AiErr
         "response.failed" | "response.incomplete" | "error" => Err(AiError::RequestFailed(
             format!("Responses 流失败：{}", event),
         )),
+        "response.output_item.done" if event["item"]["type"].as_str() == Some("function_call") => {
+            let item = &event["item"];
+            let raw_name = item["name"]
+                .as_str()
+                .ok_or_else(|| AiError::ResponseParseFailed("function_call 缺少 name".into()))?;
+            let id = item["call_id"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| AiError::ResponseParseFailed("function_call 缺少 call_id".into()))?;
+            let index = event["output_index"].as_u64().unwrap_or(0) as usize;
+            Ok(Some(ChatStreamChunk {
+                id: String::new(),
+                model: model.to_owned(),
+                delta_content: String::new(),
+                finish_reason: None,
+                tool_call_deltas: vec![nuono_ai::ChatStreamToolCallDelta {
+                    index,
+                    id: Some(id.to_owned()),
+                    name: Some(
+                        aliases
+                            .get(raw_name)
+                            .cloned()
+                            .unwrap_or_else(|| raw_name.to_owned()),
+                    ),
+                    arguments_delta: item["arguments"].as_str().unwrap_or("{}").to_owned(),
+                }],
+            }))
+        }
         "response.output_text.delta" | "response.refusal.delta" | "response.completed" => {
+            let has_function_calls = kind == "response.completed"
+                && event["response"]["output"].as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item["type"].as_str() == Some("function_call"))
+                });
             Ok(Some(ChatStreamChunk {
                 id: event["response"]["id"].as_str().unwrap_or_default().into(),
                 model: event["response"]["model"].as_str().unwrap_or(model).into(),
                 delta_content: event["delta"].as_str().unwrap_or_default().into(),
-                finish_reason: (kind == "response.completed").then(|| "stop".into()),
+                finish_reason: (kind == "response.completed").then(|| {
+                    if has_function_calls {
+                        "tool_calls".into()
+                    } else {
+                        "stop".into()
+                    }
+                }),
+                tool_call_deltas: Vec::new(),
             }))
         }
         _ => Ok(None),
@@ -498,14 +543,14 @@ mod tests {
 
     #[test]
     fn failures_and_stream_completion_are_explicit() {
-        assert!(
-            parse_response(&json!({"status":"incomplete"}), "m", "url", &HashMap::new()).is_err()
-        );
-        assert!(parse_event(r#"{"type":"response.failed"}"#, "m").is_err());
+        let empty = HashMap::new();
+        assert!(parse_response(&json!({"status":"incomplete"}), "m", "url", &empty).is_err());
+        assert!(parse_event(r#"{"type":"response.failed"}"#, "m", &empty).is_err());
         assert_eq!(
             parse_event(
                 r#"{"type":"response.output_text.delta","delta":"你好"}"#,
-                "m"
+                "m",
+                &empty,
             )
             .unwrap()
             .unwrap()
@@ -515,7 +560,8 @@ mod tests {
         assert_eq!(
             parse_event(
                 r#"{"type":"response.completed","response":{"id":"r","model":"m"}}"#,
-                "m"
+                "m",
+                &empty,
             )
             .unwrap()
             .unwrap()

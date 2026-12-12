@@ -157,13 +157,12 @@ pub struct UpdateAiConfigPayload {
 
 /// 把 AI 设置请求转成显式补丁：请求给出的字段才落库。
 ///
-/// `ai.api_key` 是 secret，走 `runtime_secrets`；GET 回显打码值（含 `****`），原样回传
-/// 或留空表示保持不变，该接口不提供显式清除（清除请用 `/config/secrets`）。其余字段
-/// 沿用原有规范化语义：temperature/max_tokens/provider 超时与熔断参数夹取、模型别名
-/// trim、自治等级白名单、策略名单去空白去重。
+/// `ai.api_key` 是密钥，走 `runtime_secrets`；读取接口回显打码值（含 `****`），原样回传
+/// 或留空表示保持不变，清除密钥请走 `/config/secrets`。其余字段执行范围夹取、空白裁剪、
+/// 去重与自治等级合法性校验；遇到非法自治等级时返回错误，避免静默降级覆盖原配置。
 pub(super) fn build_ai_config_patch(
     body: UpdateAiConfigPayload,
-) -> nuono_core::db::RuntimeConfigPatch {
+) -> Result<nuono_core::db::RuntimeConfigPatch, String> {
     let UpdateAiConfigPayload {
         output,
         provider,
@@ -285,13 +284,17 @@ pub(super) fn build_ai_config_patch(
         insert("agent_memory_auto_extract_enabled", serde_json::json!(v));
     }
     if let Some(v) = agent_autonomy {
-        insert(
-            "agent_autonomy",
-            serde_json::json!(match v.as_str() {
-                "low_risk_tools" | "approved_tools" | "admin_approved" => v,
-                _ => "reply_only".to_string(),
-            }),
-        );
+        let normalized = v.trim();
+        match normalized {
+            "reply_only" | "low_risk_tools" | "approved_tools" | "admin_approved" => {
+                insert("agent_autonomy", serde_json::json!(normalized));
+            }
+            _ => {
+                return Err(format!(
+                    "无效的自治等级 `{normalized}`，仅支持 reply_only、low_risk_tools、approved_tools 或 admin_approved"
+                ));
+            }
+        }
     }
     if let Some(v) = agent_allowed_platforms {
         insert(
@@ -330,10 +333,10 @@ pub(super) fn build_ai_config_patch(
         );
     }
 
-    nuono_core::db::RuntimeConfigPatch {
+    Ok(nuono_core::db::RuntimeConfigPatch {
         settings: serde_json::json!({ "ai": serde_json::Value::Object(ai) }),
         secrets,
-    }
+    })
 }
 
 #[utoipa::path(
@@ -348,7 +351,11 @@ pub(super) async fn update_ai_config(
     State(state): State<AppState>,
     crate::api::input::ApiJson(body): crate::api::input::ApiJson<UpdateAiConfigPayload>,
 ) -> crate::api::ApiReply<()> {
-    match state.config.update_patch(build_ai_config_patch(body)).await {
+    let patch = match build_ai_config_patch(body) {
+        Ok(patch) => patch,
+        Err(message) => return ApiResponse::bad_request(message),
+    };
+    match state.config.update_patch(patch).await {
         Ok(()) => ApiResponse::ok(()),
         Err(error) => ApiResponse::from_err(&error),
     }

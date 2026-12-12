@@ -7,7 +7,7 @@ impl Assistant {
     /// 每次最多巡检整理一张角色卡的历史记录；即使大模型服务暂不可用，调用方仍保留推进后的游标。
     pub async fn maintain_companion_history(&self, cursor: &mut Option<String>) -> Result<usize> {
         let settings = self.config.snapshot().await.ai.clone();
-        if !settings.assistant.enabled || !settings.agent_memory_enabled {
+        if !settings.assistant_active() || !settings.agent_memory_enabled {
             return Ok(0);
         }
         let raw_days = settings.assistant.raw_retention_days;
@@ -83,7 +83,7 @@ impl Assistant {
         if self.deleting.contains(&account_id)
             || self.privacy_blocked.contains(&account_id)
             || self.foreground_waiting.contains(&account_id)
-            || !latest.assistant.enabled
+            || !latest.assistant_active()
             || !latest.agent_memory_enabled
             || latest.assistant.raw_retention_days != raw_days
         {

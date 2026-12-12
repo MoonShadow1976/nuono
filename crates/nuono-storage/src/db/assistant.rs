@@ -33,7 +33,7 @@ pub enum AssistantReservation {
 }
 
 impl accounts::Model {
-    fn limit(&self, settings: &AssistantSettings, now: impl Into<DateTime<Utc>>) -> u32 {
+    fn limit(&self, settings: &AssistantSettings, now: impl Into<DateTime<Utc>>) -> Option<u32> {
         let grant = self
             .grant_until
             .map(Into::into)
@@ -115,10 +115,10 @@ impl Database {
         }) else {
             let limit = settings.effective_limit(None, now.into());
             return Ok(AssistantAccount {
-                available: limit > 0,
-                remaining: limit,
+                available: limit.is_some(),
+                remaining: limit.unwrap_or(0),
                 qq,
-                daily_limit: limit,
+                daily_limit: limit.unwrap_or(0),
                 grant_expires_at: None,
                 quota_resets_at,
             });
@@ -126,10 +126,16 @@ impl Database {
         let limit = row.limit(settings, now);
         let used = row.requests(now.timestamp().div_euclid(DAY_SECONDS))?.len() as u32;
         Ok(AssistantAccount {
-            available: limit > 0,
-            remaining: limit.saturating_sub(used),
+            available: limit.is_some(),
+            remaining: limit.map_or(0, |cap| {
+                if cap == 0 {
+                    0
+                } else {
+                    cap.saturating_sub(used)
+                }
+            }),
             qq,
-            daily_limit: limit,
+            daily_limit: limit.unwrap_or(0),
             grant_expires_at: row.grant_until.map(Into::into),
             quota_resets_at,
         })
@@ -155,13 +161,12 @@ impl Database {
             return Ok(Unavailable);
         }
         let now = db_now();
-        let limit = row.as_ref().map_or_else(
+        let Some(limit) = row.as_ref().map_or_else(
             || settings.effective_limit(None, now.into()),
             |row| row.limit(settings, now),
-        );
-        if limit == 0 {
+        ) else {
             return Ok(Unavailable);
-        }
+        };
         let day = now.timestamp().div_euclid(DAY_SECONDS);
         let mut requests = match &row {
             Some(row) => row.requests(day)?,
@@ -170,7 +175,7 @@ impl Database {
         if requests.iter().any(|id| id == request_id) {
             return Ok(Duplicate);
         }
-        if requests.len() >= limit as usize {
+        if limit > 0 && requests.len() >= limit as usize {
             return Ok(Exhausted);
         }
         requests.push(request_id.to_owned());

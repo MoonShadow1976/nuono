@@ -267,6 +267,18 @@ pub trait AiService: Send + Sync {
     fn service_name(&self) -> &str;
 }
 
+/// 流式工具调用增量片段（兼容 OpenAI Chat Completions 增量分片与 Responses 函数调用项）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatStreamToolCallDelta {
+    pub index: usize,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub arguments_delta: String,
+}
+
 /// 流式聊天响应块
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatStreamChunk {
@@ -274,6 +286,8 @@ pub struct ChatStreamChunk {
     pub model: String,
     pub delta_content: String,
     pub finish_reason: Option<String>,
+    #[serde(default)]
+    pub tool_call_deltas: Vec<ChatStreamToolCallDelta>,
 }
 
 /// 模型信息

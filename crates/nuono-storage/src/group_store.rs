@@ -13,6 +13,7 @@ use std::collections::HashMap;
 fn default_platform_label(platform: &str) -> String {
     match platform {
         "onebot" => "OneBot v11".into(),
+        "milky" => "Milky".into(),
         "qq_official" => "QQ 官方机器人".into(),
         "feishu" => "飞书".into(),
         "telegram" => "Telegram".into(),
@@ -73,15 +74,16 @@ impl GroupStore for Database {
         Ok(rows
             .into_iter()
             .map(|g| {
-                let supports_member_management = ((g.platform == "onebot"
-                    && g.namespace.is_empty()
-                    && g.conversation_kind == "group:native")
-                    || (g.platform == "qq_official"
-                        && matches!(
-                            g.conversation_kind.as_str(),
-                            "group:openid" | "group:native"
-                        )))
-                    && g.native_parent_id.is_empty();
+                let supports_member_management =
+                    ((matches!(g.platform.as_str(), "onebot" | "milky")
+                        && g.namespace.is_empty()
+                        && g.conversation_kind == "group:native")
+                        || (g.platform == "qq_official"
+                            && matches!(
+                                g.conversation_kind.as_str(),
+                                "group:openid" | "group:native"
+                            )))
+                        && g.native_parent_id.is_empty();
                 let source_label = default_platform_label(&g.platform);
                 let last_activity = last_messages
                     .get(&g.native_group_id)

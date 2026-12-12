@@ -112,7 +112,7 @@ async fn managed_service_policy_host_lifecycle() {
     assert!(db.is_group_enabled("no-private-plugin").await.unwrap());
     assert_eq!(
         settings.effective_limit(None, Utc::now()),
-        settings.daily_limit
+        Some(settings.daily_limit)
     );
     assert!(host.plugin_web_pages(Role::User).await.is_empty());
     let plugin = ServicePolicyPlugin {
@@ -122,14 +122,14 @@ async fn managed_service_policy_host_lifecycle() {
     };
     host.init_with_plugins(vec![plugin.loaded()]).await.unwrap();
     assert!(!db.is_group_enabled("no-private-plugin").await.unwrap());
-    assert_eq!(settings.effective_limit(None, Utc::now()), 0);
+    assert_eq!(settings.effective_limit(None, Utc::now()), None);
     assert_eq!(host.plugin_web_pages(Role::User).await.len(), 1);
     assert!(extension_capabilities(Role::User).contains(&"view_policy_fixture"));
     host.toggle(&name, false).await.unwrap();
     assert!(db.is_group_enabled("no-private-plugin").await.unwrap());
     assert_eq!(
         settings.effective_limit(None, Utc::now()),
-        settings.daily_limit
+        Some(settings.daily_limit)
     );
     assert!(host.plugin_web_pages(Role::User).await.is_empty());
     assert!(!extension_capabilities(Role::User).contains(&"view_policy_fixture"));
@@ -153,7 +153,7 @@ async fn managed_service_policy_host_lifecycle() {
     let grant = Some((Utc::now() + chrono::Duration::days(1), 20));
     assert_eq!(
         settings.effective_limit(grant, Utc::now()),
-        0,
+        None,
         "even valid grants wait for policy recovery"
     );
     assert!(!db.is_group_enabled("no-private-plugin").await.unwrap());
@@ -191,7 +191,7 @@ async fn managed_service_policy_host_lifecycle() {
     assert!(host.plugin_web_pages(Role::User).await.is_empty());
     assert_eq!(
         settings.effective_limit(None, Utc::now()),
-        settings.daily_limit
+        Some(settings.daily_limit)
     );
     let _ = host.shutdown().await;
     drop(host);

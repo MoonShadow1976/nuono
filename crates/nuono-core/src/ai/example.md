@@ -10,27 +10,27 @@ AI 服务模块。
 
 ```rust
 use nuono_core::ai::{
-    AiConfig, AiError, AiService, ChatRequest, ConversationManager, OpenAiCompatibleProvider,
+    AiConfig, AiError, AiService, ChatMessage, ChatRequest, OpenAiCompatibleProvider,
 };
 
 async fn chat_two_rounds(config: &AiConfig) -> Result<(), AiError> {
     let provider = OpenAiCompatibleProvider::from_config(config)?;
-    let mut conv = ConversationManager::new(10)
-        .with_system_prompt("你是一个友好的助手");
+    let mut history = vec![
+        ChatMessage::system("你是一个友好的助手"),
+        ChatMessage::user("我叫小明"),
+    ];
 
-    conv.add_user_message("session:1", "我叫小明");
-    let first = provider.chat(ChatRequest::new(conv.get_messages("session:1"))).await?;
+    let first = provider.chat(ChatRequest::new(history.clone())).await?;
     println!("AI: {}", first.content);
 #   check_response(&first, 0);
-    conv.add_assistant_message("session:1", &first.content);
+    history.push(ChatMessage::assistant(&first.content));
 
-    conv.add_user_message("session:1", "我叫什么？");
-    let second = provider.chat(ChatRequest::new(conv.get_messages("session:1"))).await?;
+    history.push(ChatMessage::user("我叫什么？"));
+    let second = provider.chat(ChatRequest::new(history.clone())).await?;
     println!("AI: {}", second.content);
 #   check_response(&second, 1);
-    conv.add_assistant_message("session:1", &second.content);
-#   assert_eq!(conv.get_messages("session:1").len(), 5);
-#   assert_eq!(conv.get_messages("session:2").len(), 1);
+    history.push(ChatMessage::assistant(&second.content));
+#   assert_eq!(history.len(), 5);
     Ok(())
 }
 #
