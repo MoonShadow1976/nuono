@@ -239,7 +239,8 @@ fn maintain_inner(
             continue;
         }
         terminal_count += 1;
-        let failed_install = job.operation == "install" && job.phase == "failed";
+        let failed_install = job.operation == "install"
+            && matches!(job.phase.as_str(), "failed" | "dismissed" | "superseded");
         if failed_install {
             failed_install_count += 1;
         }

@@ -58,7 +58,10 @@ impl StoreJob {
         )
     }
     pub fn terminal(&self) -> bool {
-        matches!(self.phase.as_str(), "failed" | "applied" | "superseded")
+        matches!(
+            self.phase.as_str(),
+            "failed" | "applied" | "superseded" | "dismissed"
+        )
     }
 }
 

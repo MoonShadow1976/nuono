@@ -253,27 +253,52 @@ async fn assistant_shares_context_and_quota_between_web_and_verified_qq() {
         StatusCode::OK
     );
     let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let provider = axum::Router::new().route("/v1/chat/completions", axum::routing::post({
-        let captured = captured.clone();
-        move |axum::Json(body): axum::Json<Value>| {
+    let provider = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post({
             let captured = captured.clone();
-            async move {
-                let mut requests = captured.lock().await;
-                requests.push(body);
-                axum::Json(json!({
-                    "id": "fixture-response",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": "fixture",
-                    "choices": [{
-                        "index": 0, "message": {"role": "assistant", "content": format!("fixture reply {}", requests.len())},
-                        "finish_reason": "stop"
-                    }],
-                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
-                }))
+            move |axum::Json(body): axum::Json<Value>| {
+                let captured = captured.clone();
+                async move {
+                    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                    let mut requests = captured.lock().await;
+                    requests.push(body);
+                    let reply = format!("fixture reply {}", requests.len());
+                    if stream {
+                        let chunk = json!({
+                            "id": "fixture-response",
+                            "object": "chat.completion.chunk",
+                            "created": 1,
+                            "model": "fixture",
+                            "choices": [{
+                                "index": 0, "delta": {"role": "assistant", "content": reply},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                        });
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                        )
+                            .into_response()
+                    } else {
+                        axum::Json(json!({
+                            "id": "fixture-response",
+                            "object": "chat.completion",
+                            "created": 1,
+                            "model": "fixture",
+                            "choices": [{
+                                "index": 0, "message": {"role": "assistant", "content": reply},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                        }))
+                        .into_response()
+                    }
+                }
             }
-        }
-    }));
+        }),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let upstream = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
@@ -497,6 +522,10 @@ async fn fault_model(f: &Fixture) -> (Arc<FaultModel>, tokio::task::JoinHandle<(
         move |axum::Json(body): axum::Json<Value>| {
             let model = model.clone();
             async move {
+                let stream = body
+                    .get("stream")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 model.requests.lock().await.push(body);
                 model.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 model.entered.notify_one();
@@ -505,6 +534,18 @@ async fn fault_model(f: &Fixture) -> (Arc<FaultModel>, tokio::task::JoinHandle<(
                 match mode {
                     1 => (StatusCode::BAD_REQUEST, axum::Json(json!({"error":{"message":"private-provider-detail","type":"fixture"}}))).into_response(),
                     2 => std::future::pending().await,
+                    _ if stream => {
+                        let chunk = json!({
+                            "id":"fault-fixture", "object":"chat.completion.chunk", "created":1, "model":"fixture",
+                            "choices":[{"index":0,"delta":{"role":"assistant","content":"recovered answer"},"finish_reason":"stop"}],
+                            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+                        });
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                        )
+                            .into_response()
+                    }
                     _ => axum::Json(json!({
                         "id":"fault-fixture", "object":"chat.completion", "created":1, "model":"fixture",
                         "choices":[{"index":0,"message":{"role":"assistant","content":"recovered answer"},"finish_reason":"stop"}],
@@ -662,7 +703,9 @@ async fn assistant_failures_refund_and_explicit_web_qq_retries_share_one_history
             .as_array()
             .unwrap()
             .iter()
-            .filter(|message| message["content"] == "only one question in history")
+            .filter(|message| message["content"]
+                .as_str()
+                .is_some_and(|content| content.starts_with("only one question in history")))
             .count(),
         1
     );

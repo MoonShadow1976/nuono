@@ -133,7 +133,7 @@ fn chat_request(requests: &[Value], text: &str) -> Value {
     requests
         .iter()
         .rev()
-        .find(|request| !is_planner(request) && last_user(request) == text)
+        .find(|request| !is_planner(request) && last_user(request).starts_with(text))
         .unwrap_or_else(|| panic!("missing model request for {text}"))
         .clone()
 }
@@ -172,13 +172,31 @@ async fn companion_experience_isolates_cards_and_honors_forgetting_and_clear_rou
             move |axum::Json(body): axum::Json<Value>| {
                 let captured = captured.clone();
                 async move {
+                    let stream = body
+                        .get("stream")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let content = model_reply(&body);
                     captured.lock().await.push(body);
-                    axum::Json(json!({
-                        "id":"companion-fixture", "object":"chat.completion", "created":1,
-                        "model":"fixture", "choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],
-                        "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
-                    }))
+                    if stream {
+                        let chunk = json!({
+                            "id":"companion-fixture", "object":"chat.completion.chunk", "created":1,
+                            "model":"fixture", "choices":[{"index":0,"delta":{"role":"assistant","content":content},"finish_reason":"stop"}],
+                            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+                        });
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                        )
+                            .into_response()
+                    } else {
+                        axum::Json(json!({
+                            "id":"companion-fixture", "object":"chat.completion", "created":1,
+                            "model":"fixture", "choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],
+                            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+                        }))
+                        .into_response()
+                    }
                 }
             }
         }),

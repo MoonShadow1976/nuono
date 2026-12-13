@@ -209,6 +209,65 @@ fn artifact_is_applied_by_binary(
     })
 }
 
+/// 判断一条历史失败任务是否已被当前运行中的程序版本自然覆盖（例如用户手工 `git checkout` 并成功重启）。
+fn failed_job_is_obsolete(
+    job: &StoreJob,
+    running: &[SourcePlugin],
+    current_framework_commit: Option<&str>,
+    current_pid: u32,
+) -> bool {
+    if job.phase != "failed" {
+        return false;
+    }
+    if matches!(job.operation.as_str(), "framework_checkout" | "update_all") {
+        // 仅在服务已重启进入新进程后，才将框架提交推进视为人工升级成功，避免覆盖当前进程刚失败的任务。
+        if job.owner_pid == current_pid {
+            return false;
+        }
+        let Some(head) = current_framework_commit else {
+            return false;
+        };
+        if let Some(previous) = job.previous_commit.as_deref()
+            && !head.eq_ignore_ascii_case(previous)
+        {
+            return true;
+        }
+        if let Some(target) = job.target_commit.as_deref()
+            && head.eq_ignore_ascii_case(target)
+        {
+            return true;
+        }
+        return false;
+    }
+    let actual = running
+        .iter()
+        .find(|plugin| plugin.kind == job.kind && plugin.id == job.plugin_id);
+    match job.operation.as_str() {
+        "install" | "enable" => actual.is_some(),
+        "uninstall" => actual.is_none(),
+        "update" => actual.is_some_and(|plugin| {
+            job_is_applied(job, running)
+                || job
+                    .previous_commit
+                    .as_deref()
+                    .zip(plugin.commit.as_deref())
+                    .is_some_and(|(prev, curr)| !curr.eq_ignore_ascii_case(prev))
+                || job
+                    .target_commit
+                    .as_deref()
+                    .zip(plugin.commit.as_deref())
+                    .is_some_and(|(target, curr)| curr.eq_ignore_ascii_case(target))
+        }),
+        _ => false,
+    }
+}
+
+pub(crate) async fn reconcile_on_startup(state: &OperationContext) {
+    if let Err(error) = reconcile(state).await {
+        tracing::warn!(%error, "启动核对插件任务记录失败，保留现有记录");
+    }
+}
+
 pub(super) async fn reconcile_locked(state: &OperationContext) -> Result<(), String> {
     let directory = directory(state);
     let root = source_root().ok();
@@ -228,9 +287,23 @@ pub(super) async fn reconcile_locked(state: &OperationContext) -> Result<(), Str
     }
     let running = source_build::running_manifest();
     let records = read_jobs(&directory)?;
+    let has_failed_framework_job = records.iter().any(|job| {
+        job.phase == "failed"
+            && matches!(job.operation.as_str(), "framework_checkout" | "update_all")
+    });
+    let current_framework_commit = if has_failed_framework_job {
+        if let Some(root) = root.as_deref() {
+            git::current_commit(root).await.ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let current_pid = std::process::id();
     for mut job in read_jobs(&directory)? {
         if job.active() {
-            if job.owner_pid != std::process::id() && process_alive(job.owner_pid) {
+            if job.owner_pid != current_pid && process_alive(job.owner_pid) {
                 continue;
             }
             if let (Some(root), Some(lock)) = (root.as_deref(), build_lock.as_ref()) {
@@ -258,6 +331,19 @@ pub(super) async fn reconcile_locked(state: &OperationContext) -> Result<(), Str
             if applied {
                 phase(&directory, &mut job, "applied", "当前程序已应用这次变更")?;
             }
+        } else if failed_job_is_obsolete(
+            &job,
+            &running,
+            current_framework_commit.as_deref(),
+            current_pid,
+        ) {
+            job.error = None;
+            phase(
+                &directory,
+                &mut job,
+                "superseded",
+                "当前运行版本已更新，旧失败记录已自动归档",
+            )?;
         }
     }
     let records = read_jobs(&directory)?;
@@ -407,6 +493,26 @@ pub(crate) async fn retry(
         }
     }
 }
+/// 由管理员手动忽略一条失败任务告警，归档为 `dismissed` 并消除待处理提示。
+pub(crate) async fn dismiss(state: OperationContext, id: String) -> OpResult<StoreJob> {
+    if uuid::Uuid::parse_str(&id).is_err() {
+        return Err(OpError::invalid("任务编号无效"));
+    }
+    let Ok(_guard) = source_build::operation_lock().try_lock_owned() else {
+        return Err(OpError::conflict(
+            "已有构建或缓存维护正在运行，请完成后再操作",
+        ));
+    };
+    let dir = directory(&state);
+    let mut job = requested_job(&dir, &id)?;
+    if job.phase != "failed" {
+        return Err(OpError::conflict("仅失败状态的任务支持忽略"));
+    }
+    job.error = None;
+    phase(&dir, &mut job, "dismissed", "已由管理员忽略")?;
+    Ok(job)
+}
+
 pub(crate) async fn restart(state: OperationContext, id: String) -> OpResult<String> {
     if crate::backup::transfer::is_pending(&state.data)
         || state.data.join(crate::backup::RESTORE_MARKER).exists()
@@ -1729,9 +1835,9 @@ pub(crate) fn health_attention(data: &FsPath) -> Result<Vec<(String, String, Str
                 _ => format!("{} 的插件操作失败", job.plugin_id),
             };
             result.push((
-                format!("plugin-job:{}", job.id),
+                format!("plugin-job-failed:{}", job.id),
                 title,
-                "原有程序继续运行，请打开插件商店或变更记录查看任务日志，修复后重试。".into(),
+                "原有程序继续运行，请打开插件商店或变更记录查看任务日志，修复后重试；若已人工处理可直接忽略。".into(),
             ));
         } else if job.phase == "awaiting_restart"
             && !artifact_is_applied(
@@ -1802,6 +1908,67 @@ mod tests {
         assert!(!job_is_applied(&job, &[source.clone()]));
         job.operation = "uninstall".into();
         assert!(job_is_applied(&job, &[source]));
+    }
+
+    #[test]
+    fn obsolete_failed_jobs_auto_clear_when_running_code_moves_forward() {
+        let mut framework = job("framework_checkout");
+        framework.phase = "failed".into();
+        framework.plugin_id = "nuono".into();
+        framework.previous_commit = Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into());
+        framework.target_commit = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into());
+        framework.owner_pid = 100;
+
+        // 同一进程内刚失败，不能立刻自动消警。
+        assert!(!failed_job_is_obsolete(
+            &framework,
+            &[],
+            Some("cccccccccccccccccccccccccccccccccccccccc"),
+            100
+        ));
+        // 重启后仍在旧提交，保留告警。
+        assert!(!failed_job_is_obsolete(
+            &framework,
+            &[],
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            200
+        ));
+        // 重启后已切到更新提交，自动归档。
+        assert!(failed_job_is_obsolete(
+            &framework,
+            &[],
+            Some("cccccccccccccccccccccccccccccccccccccccc"),
+            200
+        ));
+
+        let mut plugin_update = job("update");
+        plugin_update.phase = "failed".into();
+        plugin_update.plugin_id = "linkshownn".into();
+        plugin_update.previous_commit = Some("1111111111111111111111111111111111111111".into());
+        let running_old = [SourcePlugin {
+            kind: SourceKind::Plugin,
+            id: "linkshownn".into(),
+            commit: Some("1111111111111111111111111111111111111111".into()),
+            ..Default::default()
+        }];
+        let running_new = [SourcePlugin {
+            kind: SourceKind::Plugin,
+            id: "linkshownn".into(),
+            commit: Some("2222222222222222222222222222222222222222".into()),
+            ..Default::default()
+        }];
+        assert!(!failed_job_is_obsolete(
+            &plugin_update,
+            &running_old,
+            None,
+            200
+        ));
+        assert!(failed_job_is_obsolete(
+            &plugin_update,
+            &running_new,
+            None,
+            200
+        ));
     }
     #[test]
     fn interrupted_adapter_install_recovers_only_the_adapter_directory() {

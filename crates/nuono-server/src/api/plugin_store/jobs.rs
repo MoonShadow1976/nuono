@@ -20,6 +20,7 @@ pub(super) fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(enable_extension))
         .routes(routes!(uninstall))
         .routes(routes!(retry))
+        .routes(routes!(dismiss))
         .routes(routes!(restart))
 }
 #[derive(Deserialize, Default)]
@@ -147,6 +148,23 @@ async fn retry(
 ) -> crate::api::ApiReply<StoreJob> {
     match jobs::retry(context(&state), id, payload.isolate_failed).await {
         Ok(value) => ApiResponse::ok(value),
+        Err(error) => ApiResponse::from_err(&error.0),
+    }
+}
+/// 手动忽略失败状态的插件或框架操作告警。
+#[utoipa::path(post, path="/store/jobs/{id}/dismiss", operation_id="plugin_store_job_dismiss", tag="plugin_store", params(("id"=String,Path)), responses((status=200, body=ApiResponse<crate::source_schemas::StoreJobSchema>)))]
+async fn dismiss(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> crate::api::ApiReply<StoreJob> {
+    match jobs::dismiss(context(&state), id.clone()).await {
+        Ok(value) => {
+            state
+                .operations
+                .dismiss_issue(&format!("plugin-job-failed:{id}"))
+                .await;
+            ApiResponse::ok(value)
+        }
         Err(error) => ApiResponse::from_err(&error.0),
     }
 }

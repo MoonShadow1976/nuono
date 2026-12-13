@@ -1207,6 +1207,11 @@ pub(crate) fn health_attention(
     jobs::health_attention(data)
 }
 
+/// 服务启动时主动核对历史插件/框架任务记录，自动归档已被新版本覆盖的过期失败告警。
+pub(crate) async fn reconcile_on_startup(state: &OperationContext) {
+    jobs::reconcile_on_startup(state).await;
+}
+
 /// 在源码启动器调用 Cargo 编译前执行，回滚或清理上次中断遗留的半截插件源码变更。
 pub(crate) fn recover_before_build(root: &std::path::Path) -> Result<(), String> {
     nuono_tooling::recovery::recover_before_build(root)

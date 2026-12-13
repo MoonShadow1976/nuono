@@ -804,7 +804,7 @@ mod tests {
         let archive_v2 = make_targz(&[("index.html", b"<html>v2</html>")]);
         let sha_v2 = hex::encode(Sha256::digest(&archive_v2));
         let manifest_v2 = RemoteManifest {
-            sha256: sha_v2.clone(),
+            sha256: sha_v2,
             size: Some(archive_v2.len() as u64),
             ..manifest_v1.clone()
         };

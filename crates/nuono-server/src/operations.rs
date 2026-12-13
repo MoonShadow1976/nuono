@@ -125,6 +125,7 @@ struct CollectedHealth {
 pub struct OperationsMonitor {
     snapshot: RwLock<OperationsSnapshot>,
     notices: Mutex<BTreeMap<String, NoticeState>>,
+    refresh: tokio::sync::Notify,
     pub(crate) disk: Arc<Mutex<Option<DiskSnapshot>>>,
 }
 impl OperationsMonitor {
@@ -132,11 +133,24 @@ impl OperationsMonitor {
         Arc::new(Self {
             snapshot: RwLock::new(OperationsSnapshot::default()),
             notices: Mutex::new(BTreeMap::new()),
+            refresh: tokio::sync::Notify::new(),
             disk: Arc::new(Mutex::new(None)),
         })
     }
     pub async fn snapshot(&self) -> OperationsSnapshot {
         self.snapshot.read().await.clone()
+    }
+    /// 从当前内存健康快照中立即移除指定已忽略问题，并触发后台监控尽快重新汇总状态。
+    pub async fn dismiss_issue(&self, issue_id: &str) {
+        {
+            let mut snapshot = self.snapshot.write().await;
+            snapshot.issues.retain(|item| item.id != issue_id);
+            if snapshot.issues.is_empty() && snapshot.status == "degraded" && snapshot.db_connected
+            {
+                snapshot.status = "ok".into();
+            }
+        }
+        self.refresh.notify_one();
     }
     pub async fn disk(&self, state: &AppState) -> Result<DiskSnapshot, String> {
         disk::snapshot(self, state).await
@@ -181,7 +195,10 @@ pub fn start(state: AppState) -> tokio::task::JoinHandle<()> {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                () = state.operations.refresh.notified() => {}
+            }
             if !state.readiness.load(std::sync::atomic::Ordering::Acquire) {
                 continue;
             }

@@ -349,11 +349,11 @@ async fn legacy_routes_distinguish_bad_input_missing_state_and_conflicts() {
             json!({"repo_url":"https://github.com/xinxiuzhu/nuono-adapter-qq.git","id":"hub"}),
             400,
         ),
-        ("POST", "/api/store/jobs/not-a-uuid/retry", Value::Null, 400),
+        ("POST", "/api/store/jobs/not-a-uuid/retry", json!({}), 400),
         (
             "POST",
             "/api/store/jobs/00000000-0000-0000-0000-000000000000/retry",
-            Value::Null,
+            json!({}),
             404,
         ),
         (
