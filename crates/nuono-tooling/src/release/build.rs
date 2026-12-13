@@ -33,9 +33,11 @@ pub fn source(root: &Path, kind: &str, id: &str) -> Result<SourceRecord> {
     );
     let status = git(root, &["status", "--porcelain", "--untracked-files=all"])?;
     ensure!(
-        status
-            .lines()
-            .all(|line| line.is_empty() || line == "?? .nuono-pin"),
+        status.lines().all(|line| {
+            line.is_empty()
+                || line == "?? .nuono-pin"
+                || line == format!("?? {}", crate::source_build::DISABLED_MARKER)
+        }),
         "发行源码存在未提交修改，请先记录源码版本: {}",
         root.display()
     );
@@ -267,8 +269,9 @@ pub fn build(
             );
         }
     }
-    let dashboard_before = inventory(&root.join("nuono-hub/dist"))?;
-    dashboard(&root.join("nuono-hub/dist"))?;
+    let dashboard_source = resolve_dashboard_source(&root)?;
+    let dashboard_before = inventory(&dashboard_source)?;
+    dashboard(&dashboard_source)?;
     let default = PathBuf::from("nuono.toml");
     let config = config.unwrap_or(&default);
     let candidate = source_build::build_candidate_prepared_locked(
@@ -294,7 +297,7 @@ pub fn build(
         "构建后扩展源码已变化"
     );
     ensure!(
-        dashboard_before == inventory(&root.join("nuono-hub/dist"))?,
+        dashboard_before == inventory(&dashboard_source)?,
         "构建期间 Dashboard 已变化"
     );
     fs::create_dir_all(parent)?;
@@ -308,10 +311,7 @@ pub fn build(
             && application.build.target_triple == application.build.build_host,
         "完整发行目前只支持本机编译目标"
     );
-    copy_tree(
-        &root.join("nuono-hub/dist"),
-        &staging.0.join("nuono-hub/dist"),
-    )?;
+    copy_tree(&dashboard_source, &staging.0.join("nuono-hub/dist"))?;
     ensure!(
         dashboard_before == inventory(&staging.0.join("nuono-hub/dist"))?,
         "复制 Dashboard 时资产发生变化"
@@ -465,4 +465,29 @@ pub fn destination(output: &Path, target: &Path) -> Result<PathBuf> {
         Ok(_) => anyhow::bail!("发行目录已存在，拒绝覆盖: {}", output.display()),
         Err(error) => Err(error.into()),
     }
+}
+
+fn resolve_dashboard_source(root: &Path) -> Result<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("NUONO_WEB_DIST").map(PathBuf::from)
+        && env_dir.join("index.html").is_file()
+    {
+        return Ok(env_dir);
+    }
+    let workspace_dist = root.join("nuono-hub/dist");
+    if workspace_dist.join("index.html").is_file() {
+        return Ok(workspace_dist);
+    }
+    let managed_root = root.join("data/web-dist");
+    if let Ok(content) = fs::read_to_string(managed_root.join("current.json"))
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&content)
+        && let Some(dir) = value.get("dir").and_then(serde_json::Value::as_str)
+    {
+        let candidate = managed_root.join(dir);
+        if candidate.join("index.html").is_file() {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!(
+        "缺少可用于离线发行的前端静态产物；请先设置 NUONO_WEB_DIST 指向已构建的 dist 目录，或先启动一次 Nuono 拉取前端产物至 data/web-dist"
+    )
 }

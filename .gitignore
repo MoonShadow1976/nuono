@@ -1,6 +1,7 @@
 # Rust 构建产物与本地源码扩展
 target/
 /dist/
+/nuono-hub/dist/
 /plugins/*/
 /plugins/.*.scaffold.lock
 /adapters/*/

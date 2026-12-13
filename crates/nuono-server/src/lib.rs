@@ -41,6 +41,7 @@ mod source_schemas;
 mod source_startup;
 mod startup;
 mod startup_progress;
+mod web_dist;
 mod ws;
 
 pub use build_metadata::{BuildDependencyMetadata, BuildMetadata};
@@ -75,6 +76,7 @@ pub struct AppState {
     pub db: Database,
     pub operations: Arc<operations::OperationsMonitor>,
     pub paths: nuono_core::core::Paths,
+    pub(crate) web_dist: Arc<web_dist::WebDistManager>,
     pub identity_assets_lock: Arc<Mutex<()>>,
     pub(crate) asset_uploads: Arc<asset_uploads::AssetUploads>,
     pub(crate) plugin_page_sessions: Arc<api::plugin_pages::PageSessions>,

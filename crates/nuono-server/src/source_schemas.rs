@@ -3,7 +3,7 @@
 use nuono_tooling::{
     recovery::StoreJob,
     sdk_profile::{ExtensionSdkProfile, SdkProfileSource, SdkTier},
-    source_build::{BuildArtifact, SourceKind, SourcePlugin},
+    source_build::{BuildArtifact, FailedExtension, SourceKind, SourcePlugin},
 };
 #[derive(serde::Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -130,6 +130,30 @@ const _: fn(&BuildArtifact) = |source| {
 };
 
 #[derive(serde::Serialize, utoipa::ToSchema)]
+#[schema(as = FailedExtension)]
+#[allow(dead_code)]
+pub(crate) struct FailedExtensionSchema {
+    #[serde(default)]
+    #[schema(value_type = SourceKindSchema)]
+    pub kind: SourceKind,
+    pub id: String,
+    pub package: String,
+    pub summary: String,
+}
+const _: fn(&FailedExtension) = |source| {
+    let FailedExtension {
+        kind,
+        id,
+        package,
+        summary,
+    } = source;
+    let _: &SourceKind = kind;
+    let _: &String = id;
+    let _: &String = package;
+    let _: &String = summary;
+};
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
 #[schema(as = StoreJob)]
 #[allow(dead_code)]
 pub(crate) struct StoreJobSchema {
@@ -146,6 +170,8 @@ pub(crate) struct StoreJobSchema {
     pub updated_at: String,
     pub repo_url: Option<String>,
     pub previous_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_branch: Option<String>,
     /// 显式指定的目标 Git commit（旧版任务记录中无此字段）。
     #[serde(default)]
     pub target_commit: Option<String>,
@@ -163,6 +189,10 @@ pub(crate) struct StoreJobSchema {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<BuildArtifactSchema>)]
     pub artifact: Option<BuildArtifact>,
+    /// 编译阶段由 `rustc` 精准归因的失败扩展列表。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<FailedExtensionSchema>)]
+    pub failed_extensions: Vec<FailedExtension>,
     #[serde(default)]
     pub owner_pid: u32,
     #[serde(default)]
@@ -181,6 +211,7 @@ const _: fn(&StoreJob) = |source| {
         updated_at,
         repo_url,
         previous_commit,
+        previous_branch,
         target_commit,
         expected_source_commit,
         source_switched,
@@ -189,6 +220,7 @@ const _: fn(&StoreJob) = |source| {
         previously_enabled,
         expected,
         artifact,
+        failed_extensions,
         owner_pid,
         log,
     } = source;
@@ -203,6 +235,7 @@ const _: fn(&StoreJob) = |source| {
     let _: &String = updated_at;
     let _: &Option<String> = repo_url;
     let _: &Option<String> = previous_commit;
+    let _: &Option<String> = previous_branch;
     let _: &Option<String> = target_commit;
     let _: &Option<String> = expected_source_commit;
     let _: &Option<bool> = source_switched;
@@ -211,6 +244,7 @@ const _: fn(&StoreJob) = |source| {
     let _: &bool = previously_enabled;
     let _: &Option<SourcePlugin> = expected;
     let _: &Option<BuildArtifact> = artifact;
+    let _: &Vec<FailedExtension> = failed_extensions;
     let _: &u32 = owner_pid;
     let _: &String = log;
 };

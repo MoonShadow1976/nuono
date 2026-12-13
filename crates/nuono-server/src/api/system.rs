@@ -15,6 +15,8 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(operations))
         .routes(routes!(disk_usage))
         .routes(routes!(clean_build_cache))
+        .routes(routes!(web_dist_status))
+        .routes(routes!(web_dist_sync))
 }
 
 #[utoipa::path(get, path = "/operations", operation_id = "system_operations", tag = "system",
@@ -51,6 +53,25 @@ async fn clean_build_cache(
     match state.operations.clean(&state, &body.confirmation).await {
         Ok(value) => ApiResponse::ok(value),
         Err(error) => ApiResponse::from_err(&error),
+    }
+}
+
+#[utoipa::path(get, path = "/web-dist", operation_id = "system_web_dist_status", tag = "system",
+    responses((status = 200, description = "当前前端静态产物来源、版本与同步状态", body = ApiResponse<crate::web_dist::WebDistStatus>)))]
+async fn web_dist_status(
+    State(state): State<AppState>,
+) -> crate::api::ApiReply<crate::web_dist::WebDistStatus> {
+    ApiResponse::ok(state.web_dist.status())
+}
+
+#[utoipa::path(post, path = "/web-dist/sync", operation_id = "system_web_dist_sync", tag = "system",
+    responses((status = 200, description = "检查并拉取最新前端静态产物，下载校验通过后免重启热切换生效", body = ApiResponse<crate::web_dist::WebDistSyncResult>)))]
+async fn web_dist_sync(
+    State(state): State<AppState>,
+) -> crate::api::ApiReply<crate::web_dist::WebDistSyncResult> {
+    match state.web_dist.sync_once().await {
+        Ok(result) => ApiResponse::ok(result),
+        Err(error) => ApiResponse::internal(error),
     }
 }
 

@@ -313,12 +313,18 @@ pub(crate) async fn async_main(cli: Cli) -> anyhow::Result<i32> {
 
     let readiness = Arc::new(AtomicBool::new(false));
     let business_startup = crate::business_startup::BusinessStartup::new();
+    let web_dist = crate::web_dist::WebDistManager::new(
+        paths.data.clone(),
+        paths.web_dist.clone(),
+        cfg_arc.clone(),
+    );
     let (http_started, http_start) = tokio::sync::oneshot::channel();
     let runtime_listen_port = Arc::new(OnceLock::new());
     let app_state = AppState {
         db: db.clone(),
         operations: crate::operations::OperationsMonitor::new(),
         paths: paths.clone(),
+        web_dist: web_dist.clone(),
         identity_assets_lock: Arc::new(Mutex::new(())),
         asset_uploads: crate::asset_uploads::AssetUploads::new(),
         plugin_page_sessions: crate::api::plugin_pages::PageSessions::new(),
@@ -368,6 +374,10 @@ pub(crate) async fn async_main(cli: Cli) -> anyhow::Result<i32> {
             readiness.clone(),
             background_tasks.token(),
         ),
+    );
+    background_tasks.spawn(
+        "web-dist-sync",
+        web_dist.run_startup_sync(background_tasks.token()),
     );
     crate::host_maintenance::start(
         &mut background_tasks,

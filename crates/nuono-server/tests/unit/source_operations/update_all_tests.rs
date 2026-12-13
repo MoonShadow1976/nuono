@@ -150,6 +150,7 @@ async fn framework_check_detects_up_to_date_fast_forward_ahead_diverged_dirty_an
             to: v2.clone(),
             behind: 1,
             from_version: Some("0.0.2".into()),
+            was_detached: false,
         })
     );
 
@@ -161,12 +162,30 @@ async fn framework_check_detects_up_to_date_fast_forward_ahead_diverged_dirty_an
     ));
     git_ok(&work, &["checkout", "--", "Cargo.toml"]).await;
 
-    // 游离 HEAD -> 安全跳过。
+    // 游离 HEAD 且严格落后于远端默认分支 -> 自动识别为可快进自愈更新。
     git_ok(&work, &["checkout", "--detach", &v1]).await;
-    assert!(matches!(
+    let detached_update = FrameworkUpdate {
+        branch: "main".into(),
+        from: v1.clone(),
+        to: v2.clone(),
+        behind: 1,
+        from_version: Some("0.0.2".into()),
+        was_detached: true,
+    };
+    assert_eq!(
         check_framework_repo(&work, allow_any_remote, &network).await,
-        FrameworkCheck::Skipped { ref reason, .. } if reason.contains("detached")
-    ));
+        FrameworkCheck::UpdateAvailable(detached_update.clone())
+    );
+    // 验证游离 HEAD 升级后切回 main 分支，失败回滚时恢复游离原提交。
+    let mut rollback = RollbackPlan::default();
+    apply_source_updates(&work, Some(&detached_update), &[], &[], &mut rollback)
+        .await
+        .unwrap();
+    assert_eq!(git::current_branch(&work).await.as_deref(), Some("main"));
+    assert_eq!(git::current_commit(&work).await.unwrap(), v2);
+    rollback.restore(&work).await.unwrap();
+    assert_eq!(git::current_branch(&work).await, None);
+    assert_eq!(git::current_commit(&work).await.unwrap(), v1);
     git_ok(&work, &["checkout", "main"]).await;
 
     // 本地产生分叉提交 -> 安全跳过。
@@ -345,11 +364,26 @@ async fn apply_and_rollback_restores_framework_and_all_extensions_including_pins
         .collect();
     assert_eq!(ext_updates.len(), 2);
 
+    // 模拟原本被暂禁的插件在收到新版本后自动解除暂禁，且同时隔离另一扩展并在回滚时完整还原。
+    source_build::disable_source(&plugin_dir, "旧版不兼容").unwrap();
     let mut rollback = RollbackPlan::default();
-    apply_source_updates(&work, Some(&fw_update), &ext_updates, &mut rollback)
-        .await
-        .unwrap();
+    let isolate = vec![IsolateExtension {
+        kind: SourceKind::Adapter,
+        id: "qq".into(),
+        reason: "测试隔离".into(),
+    }];
+    apply_source_updates(
+        &work,
+        Some(&fw_update),
+        &ext_updates,
+        &isolate,
+        &mut rollback,
+    )
+    .await
+    .unwrap();
 
+    assert!(!source_build::is_source_disabled(&plugin_dir));
+    assert!(source_build::is_source_disabled(&adapter_dir));
     assert_eq!(git::current_commit(&work).await.unwrap(), fw_v2);
     assert_eq!(git::current_commit(&plugin_dir).await.unwrap(), plugin_v2);
     assert_eq!(git::current_commit(&adapter_dir).await.unwrap(), adapter_v2);
@@ -362,8 +396,10 @@ async fn apply_and_rollback_restores_framework_and_all_extensions_including_pins
         format!("{plugin_v2}\n")
     );
 
-    // 模拟编译失败后执行事务回滚：框架、插件分支、适配器游离提交与 `.nuono-pin` 均需完全还原。
+    // 模拟编译失败后执行事务回滚：框架、插件分支、适配器游离提交、`.nuono-pin` 与 `.nuono-disabled` 均需完全还原。
     rollback.restore(&work).await.unwrap();
+    assert!(source_build::is_source_disabled(&plugin_dir));
+    assert!(!source_build::is_source_disabled(&adapter_dir));
     assert_eq!(git::current_commit(&work).await.unwrap(), fw_v1);
     assert_eq!(git::current_commit(&plugin_dir).await.unwrap(), plugin_v1);
     assert_eq!(git::current_commit(&adapter_dir).await.unwrap(), adapter_v1);
@@ -446,7 +482,7 @@ async fn store_policy_mismatch_and_invalid_manifest_prevent_unsafe_extension_upd
         other => panic!("expected update candidate, got {other:?}"),
     };
     let mut rollback = RollbackPlan::default();
-    let error = apply_source_updates(&work, None, &[update], &mut rollback)
+    let error = apply_source_updates(&work, None, &[update], &[], &mut rollback)
         .await
         .unwrap_err();
     assert!(error.contains("清单校验失败"));

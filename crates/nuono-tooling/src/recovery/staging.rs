@@ -64,8 +64,11 @@ fn fingerprint(root: &FsPath) -> Result<String, String> {
             .map_err(|e| e.to_string())?;
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
-            // `.nuono-pin` 由宿主在 Git 检出后写入，不属于原始下载的代码树内容。
-            if path == root && entry.file_name() == ".nuono-pin" {
+            // `.nuono-pin` 与 `.nuono-disabled` 由宿主管理，不属于原始下载的代码树内容。
+            if path == root
+                && (entry.file_name() == ".nuono-pin"
+                    || entry.file_name() == crate::source_build::DISABLED_MARKER)
+            {
                 continue;
             }
             *count += 1;

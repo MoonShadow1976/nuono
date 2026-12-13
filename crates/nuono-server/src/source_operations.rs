@@ -381,6 +381,12 @@ pub struct InstalledExtension {
     pub running_version: Option<String>,
     pub running_commit: Option<String>,
     pub pending_restart: bool,
+    /// 扩展是否因与当前框架不兼容而被暂时跳过编译（保留源码与业务数据）。
+    #[serde(default)]
+    pub build_disabled: bool,
+    /// 暂时跳过编译的原因说明。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_disabled_reason: Option<String>,
     /// 本机已安装源码的 SDK 层级、依赖 crate 与触达能力画像。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<crate::source_schemas::ExtensionSdkProfileSchema>)]
@@ -678,6 +684,8 @@ fn collect_installed_extensions(
             running_version: None,
             running_commit: None,
             pending_restart: false,
+            build_disabled: false,
+            build_disabled_reason: None,
             sdk_profile: None,
         };
         mark_installed_extension_state(&mut item, &target, Some(compiled), source_available);
@@ -733,10 +741,11 @@ fn pending_restart_state(
 ) -> bool {
     // 独立导出的预编译程序已静态包含所有插件，无需依赖本地源码目录；
     // 而在源码工作区部署模式下，若运行中插件的源码目录被删除或版本不一致，则标记为需要重启。
+    let active_on_disk = installed && !crate::source_build::is_source_disabled(target);
     source_available
         && match running {
             Some(running) => {
-                !installed
+                !active_on_disk
                     || crate::source_build::source_identity(target)
                         .map(|source| {
                             source.source_hash != running.source_hash
@@ -744,7 +753,7 @@ fn pending_restart_state(
                         })
                         .unwrap_or(true)
             }
-            None => installed,
+            None => active_on_disk,
         }
 }
 
@@ -773,6 +782,8 @@ fn mark_installed_extension_state(
     if item.installed {
         item.installed_commit = installed_commit(target);
         item.installed_version = read_manifest_version(target);
+        item.build_disabled = crate::source_build::is_source_disabled(target);
+        item.build_disabled_reason = crate::source_build::disabled_source_reason(target);
     }
     if let Some(running) = running {
         item.runtime_name = running.runtime_name.clone();
@@ -853,6 +864,8 @@ fn read_installed_extension(
         running_version: None,
         running_commit: None,
         pending_restart: false,
+        build_disabled: false,
+        build_disabled_reason: None,
         sdk_profile,
     })
 }

@@ -59,7 +59,7 @@ fn sanitize_build_line(line: &str, secrets: &[String]) -> String {
     nuono_core::telemetry::sanitize_file_line(&line).0
 }
 
-fn log_output(directory: PathBuf, id: String) -> source_build::BuildOutput {
+pub(super) fn log_output(directory: PathBuf, id: String) -> source_build::BuildOutput {
     let secrets: Vec<String> = std::env::vars()
         .filter(|(key, value)| {
             let key = key.to_ascii_uppercase();
@@ -158,7 +158,7 @@ async fn reconcile(state: &OperationContext) -> Result<(), String> {
     reconcile_locked(state).await
 }
 fn job_is_applied(job: &StoreJob, running: &[SourcePlugin]) -> bool {
-    if job.operation == "framework_checkout" {
+    if matches!(job.operation.as_str(), "framework_checkout" | "update_all") {
         return true;
     }
     let actual = running
@@ -166,6 +166,8 @@ fn job_is_applied(job: &StoreJob, running: &[SourcePlugin]) -> bool {
         .find(|p| p.kind == job.kind && p.id == job.plugin_id);
     if job.operation == "uninstall" {
         actual.is_none()
+    } else if job.operation == "enable" {
+        actual.is_some()
     } else {
         actual
             .zip(job.expected.as_ref())
@@ -342,24 +344,68 @@ pub(crate) async fn list_jobs(
     })
 }
 
-pub(crate) async fn retry(state: OperationContext, id: String) -> OpResult<StoreJob> {
-    let job = match requested_job(&directory(&state), &id) {
-        Ok(job) => job,
-        Err(e) => return Err(e),
-    };
+pub(crate) async fn retry(
+    state: OperationContext,
+    id: String,
+    isolate_failed: bool,
+) -> OpResult<StoreJob> {
+    let job = requested_job(&directory(&state), &id)?;
     if job.phase != "failed" {
         return Err(OpError::conflict("只有失败的任务可以重试"));
     }
+    let isolate_extensions: Vec<super::update_all::IsolateExtension> = if isolate_failed {
+        if job.failed_extensions.is_empty() {
+            return Err(OpError::conflict(
+                "该失败任务未检测到可隔离的不兼容扩展，请直接查看错误日志",
+            ));
+        }
+        job.failed_extensions
+            .iter()
+            .map(|item| super::update_all::IsolateExtension {
+                kind: item.kind,
+                id: item.id.clone(),
+                reason: if item.summary.is_empty() {
+                    "升级时因与当前框架不兼容被暂时跳过编译".to_string()
+                } else {
+                    format!("升级时编译不兼容：{}", item.summary)
+                },
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let operation = job.operation.clone();
-    submit(
-        state,
-        super::source_key(job.kind, &job.plugin_id),
-        &operation,
-        job.repo_url,
-        job.target_commit,
-        job.expected_source_commit,
-    )
-    .await
+    match operation.as_str() {
+        "update_all" => super::update_all::submit_update_all(state, isolate_extensions).await,
+        "framework_checkout" => {
+            let commit = job
+                .target_commit
+                .ok_or_else(|| OpError::conflict("缺少目标框架提交，无法重试"))?;
+            let expected = job
+                .expected_source_commit
+                .or(job.previous_commit)
+                .ok_or_else(|| OpError::conflict("缺少原始框架提交，请刷新版本页后重新切换"))?;
+            submit_framework_checkout_with_isolations(state, commit, expected, isolate_extensions)
+                .await
+        }
+        "enable" => submit_enable(state, super::source_key(job.kind, &job.plugin_id)).await,
+        _ => {
+            if isolate_failed {
+                return Err(OpError::conflict(
+                    "仅联合更新或框架版本切换任务支持暂禁不兼容扩展并继续",
+                ));
+            }
+            submit(
+                state,
+                super::source_key(job.kind, &job.plugin_id),
+                &operation,
+                job.repo_url,
+                job.target_commit,
+                job.expected_source_commit,
+            )
+            .await
+        }
+    }
 }
 pub(crate) async fn restart(state: OperationContext, id: String) -> OpResult<String> {
     if crate::backup::transfer::is_pending(&state.data)
@@ -441,6 +487,15 @@ pub(crate) async fn submit_framework_checkout(
     commit: String,
     expected: String,
 ) -> OpResult<StoreJob> {
+    submit_framework_checkout_with_isolations(state, commit, expected, Vec::new()).await
+}
+
+pub(crate) async fn submit_framework_checkout_with_isolations(
+    state: OperationContext,
+    commit: String,
+    expected: String,
+    isolate_extensions: Vec<super::update_all::IsolateExtension>,
+) -> OpResult<StoreJob> {
     if crate::backup::transfer::is_pending(&state.data)
         || state.data.join(crate::backup::RESTORE_MARKER).exists()
     {
@@ -471,6 +526,21 @@ pub(crate) async fn submit_framework_checkout(
     {
         return Err(OpError::conflict("已有源码任务仍在运行，请等待该任务结束"));
     }
+    for iso in &isolate_extensions {
+        if !is_valid_plugin_id(&iso.id) {
+            return Err(OpError::invalid(format!(
+                "待隔离的扩展编号无效：{}",
+                iso.id
+            )));
+        }
+        let target = root.join(iso.kind.directory()).join(&iso.id);
+        if !target.join("Cargo.toml").is_file() {
+            return Err(OpError::missing(format!(
+                "找不到待隔离的扩展目录：{}",
+                iso.id
+            )));
+        }
+    }
     let validation = async {
         git::independent_repository(&root).await?;
         if git::framework_dirty(&root).await? {
@@ -496,6 +566,7 @@ pub(crate) async fn submit_framework_checkout(
         updated_at: now,
         repo_url: None,
         previous_commit: None,
+        previous_branch: None,
         target_commit: Some(commit.to_ascii_lowercase()),
         expected_source_commit: Some(expected.to_ascii_lowercase()),
         source_switched: Some(false),
@@ -504,6 +575,7 @@ pub(crate) async fn submit_framework_checkout(
         previously_enabled: false,
         expected: None,
         artifact: None,
+        failed_extensions: Vec::new(),
         owner_pid: std::process::id(),
         log: String::new(),
     };
@@ -539,8 +611,44 @@ pub(crate) async fn submit_framework_checkout(
                     return;
                 }
             };
+        let mut saved_disabled: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+        for iso in &isolate_extensions {
+            let target = root.join(iso.kind.directory()).join(&iso.id);
+            let marker = target.join(source_build::DISABLED_MARKER);
+            saved_disabled.push((
+                marker,
+                fs::read(target.join(source_build::DISABLED_MARKER)).ok(),
+            ));
+            if let Err(error) = source_build::disable_source(&target, &iso.reason) {
+                for (path, prev) in saved_disabled.into_iter().rev() {
+                    match prev {
+                        Some(bytes) => {
+                            let _ = fs::write(path, bytes);
+                        }
+                        None if path.exists() => {
+                            let _ = fs::remove_file(path);
+                        }
+                        None => {}
+                    }
+                }
+                job.error = Some(format!("写入扩展暂禁标记失败：{error}"));
+                let _ = phase(&directory(&state), &mut job, "failed", "无法暂禁不兼容扩展");
+                return;
+            }
+        }
         let result = run_job(&state, &root, &mut job, build_lock.clone(), true).await;
         if let Err(error) = result {
+            for (path, prev) in saved_disabled.into_iter().rev() {
+                match prev {
+                    Some(bytes) => {
+                        let _ = fs::write(path, bytes);
+                    }
+                    None if path.exists() => {
+                        let _ = fs::remove_file(path);
+                    }
+                    None => {}
+                }
+            }
             let recovery = recover_source_locked(&root, &job, &build_lock).await;
             let error = match recovery {
                 Ok(()) => format!("{error}；原有运行程序和框架源码已保留"),
@@ -551,11 +659,128 @@ pub(crate) async fn submit_framework_checkout(
             let (error, _) = nuono_core::telemetry::sanitize_file_line(&error);
             job.error = Some(error.clone());
             log_output(directory(&state), job.id.clone())(&error);
+            let msg = if job.failed_extensions.is_empty() {
+                "框架版本切换失败，请查看日志；修复后可重试"
+            } else {
+                "检测到不兼容扩展导致切换失败，已恢复原版本；可一键暂禁不兼容扩展后继续切换"
+            };
+            let _ = phase(&directory(&state), &mut job, "failed", msg);
+        }
+    });
+    Ok(response)
+}
+
+/// 解除不兼容扩展的暂禁编译标记，并触发统一构建以恢复运行。
+pub(crate) async fn submit_enable(state: OperationContext, id: String) -> OpResult<StoreJob> {
+    if crate::backup::transfer::is_pending(&state.data)
+        || state.data.join(crate::backup::RESTORE_MARKER).exists()
+    {
+        return Err(OpError::conflict(
+            "已有数据恢复安排，完成恢复前不能变更插件状态",
+        ));
+    }
+    let (kind, id) = super::parse_source_key(&id).map_err(OpError::invalid)?;
+    if !is_valid_plugin_id(&id) {
+        return Err(OpError::invalid("插件编号无效"));
+    }
+    let root = source_root()?;
+    if !tool_exists("cargo") || !tool_exists("git") {
+        return Err(OpError::conflict("缺少 Cargo 或 Git，无法恢复扩展编译"));
+    }
+    let Ok(guard) = source_build::operation_lock().try_lock_owned() else {
+        return Err(OpError::conflict(
+            "已有构建或缓存维护正在运行，请在任务列表查看进度",
+        ));
+    };
+    reconcile_locked(&state).await?;
+    if read_jobs(&directory(&state))?
+        .iter()
+        .any(|job| job.active() && process_alive(job.owner_pid))
+    {
+        return Err(OpError::conflict("已有源码任务仍在运行，请等待该任务结束"));
+    }
+    let target = root.join(kind.directory()).join(&id);
+    if !target.join("Cargo.toml").is_file() {
+        return Err(OpError::missing("找不到该扩展的源码目录"));
+    }
+    if !source_build::is_source_disabled(&target) {
+        return Err(OpError::conflict("该扩展当前未处于暂禁编译状态"));
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let job = StoreJob {
+        kind,
+        id: uuid::Uuid::new_v4().to_string(),
+        plugin_id: id,
+        operation: "enable".into(),
+        phase: "queued".into(),
+        message: "正在恢复扩展参与编译并重新构建".into(),
+        error: None,
+        created_at: now.clone(),
+        updated_at: now,
+        repo_url: None,
+        previous_commit: None,
+        previous_branch: None,
+        target_commit: None,
+        expected_source_commit: None,
+        source_switched: Some(false),
+        staged_name: None,
+        runtime_name: None,
+        previously_enabled: false,
+        expected: None,
+        artifact: None,
+        failed_extensions: Vec::new(),
+        owner_pid: std::process::id(),
+        log: String::new(),
+    };
+    persist(&directory(&state), &job)?;
+    let response = job.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let mut job = job;
+        let lock_root = root.clone();
+        let build_lock =
+            match tokio::task::spawn_blocking(move || source_build::application_lock(&lock_root))
+                .await
+            {
+                Ok(Ok(lock)) => Arc::new(lock),
+                Ok(Err(error)) => {
+                    job.error = Some(format!("无法获取构建锁: {error:#}"));
+                    let _ = phase(&directory(&state), &mut job, "failed", "无法恢复扩展编译");
+                    return;
+                }
+                Err(error) => {
+                    job.error = Some(format!("无法获取构建锁: {error}"));
+                    let _ = phase(&directory(&state), &mut job, "failed", "无法恢复扩展编译");
+                    return;
+                }
+            };
+        let target = root.join(job.kind.directory()).join(&job.plugin_id);
+        let marker = target.join(source_build::DISABLED_MARKER);
+        let previous_marker = fs::read(&marker).ok();
+        if let Err(error) = source_build::enable_source(&target) {
+            job.error = Some(format!("移除暂禁标记失败：{error}"));
             let _ = phase(
                 &directory(&state),
                 &mut job,
                 "failed",
-                "框架版本切换失败，请查看日志；修复后可重试",
+                "无法移除扩展暂禁标记",
+            );
+            return;
+        }
+        let result = run_job(&state, &root, &mut job, build_lock.clone(), true).await;
+        if let Err(error) = result {
+            if let Some(bytes) = previous_marker {
+                let _ = fs::write(&marker, bytes);
+            }
+            let _ = recover_source_locked(&root, &job, &build_lock).await;
+            let (error, _) = nuono_core::telemetry::sanitize_file_line(&error);
+            job.error = Some(format!("{error}；已保持该扩展的暂禁编译状态"));
+            log_output(directory(&state), job.id.clone())(&error);
+            let _ = phase(
+                &directory(&state),
+                &mut job,
+                "failed",
+                "扩展仍与当前框架不兼容，已保持暂禁状态",
             );
         }
     });
@@ -782,6 +1007,7 @@ async fn submit_with_id_mode(
         updated_at: now,
         repo_url,
         previous_commit: None,
+        previous_branch: None,
         target_commit: target_commit.map(|s| s.to_ascii_lowercase()),
         expected_source_commit: expected_source_commit.map(|s| s.to_ascii_lowercase()),
         source_switched: Some(false),
@@ -790,6 +1016,7 @@ async fn submit_with_id_mode(
         previously_enabled: false,
         expected: None,
         artifact: None,
+        failed_extensions: Vec::new(),
         owner_pid: std::process::id(),
         log: String::new(),
     };
@@ -907,6 +1134,7 @@ async fn run_job(
         }
         let previous = git::current_commit(root).await?;
         job.previous_commit = Some(previous.clone());
+        job.previous_branch = git::current_branch(root).await;
         phase(
             &directory,
             job,
@@ -919,19 +1147,40 @@ async fn run_job(
         }
         job.source_switched = Some(true);
         persist(&directory, job)?;
-        logged_git(
-            root,
-            vec!["checkout".into(), "--detach".into(), commit.clone()],
-            output.clone(),
-            &network,
-        )
-        .await?;
+        // 若目标提交与远端跟踪分支（如 origin/main）一致，直接留在分支上，避免把生产仓库打进游离 HEAD。
+        let tracking_branch = {
+            let candidate = if let Some(branch) = &job.previous_branch {
+                Some((branch.clone(), format!("refs/remotes/origin/{branch}")))
+            } else {
+                git::resolve_default_origin_branch(root).await
+            };
+            if let Some((branch, reference)) = candidate {
+                git::run_git(
+                    root,
+                    &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
+                )
+                .await
+                .ok()
+                .filter(|sha| sha.trim().eq_ignore_ascii_case(&commit))
+                .map(|_| branch)
+            } else {
+                None
+            }
+        };
+        let checkout_args = if let Some(branch) = tracking_branch {
+            vec!["checkout".into(), "-B".into(), branch, commit.clone()]
+        } else {
+            vec!["checkout".into(), "--detach".into(), commit.clone()]
+        };
+        logged_git(root, checkout_args, output.clone(), &network).await?;
         if !git::current_commit(root)
             .await?
             .eq_ignore_ascii_case(&commit)
         {
             return Err("切换后框架 HEAD 与所选版本不一致，已停止构建".into());
         }
+    } else if job.operation == "enable" {
+        job.expected = Some(source_build::source_identity(&target).map_err(|e| e.to_string())?);
     } else if job.operation == "uninstall" {
         // 此阶段只停用并移走源码，不清理 DB 注册或群设置。新程序启动确认完整
         // 插件名单后再事务清理；构建失败或尚未重启时保留这些记录以供恢复。
@@ -1183,6 +1432,17 @@ async fn run_job(
         }
         job.expected = Some(source_build::source_identity(&target).map_err(|e| e.to_string())?);
     }
+    // 若本次是对曾暂禁编译的扩展执行更新，先临时解除暂禁标记参与编译，构建失败时再恢复原标记。
+    let previous_disabled_marker = if job.operation == "update" {
+        let marker = target.join(source_build::DISABLED_MARKER);
+        let saved = fs::read(&marker).ok();
+        if saved.is_some() {
+            source_build::enable_source(&target).map_err(|e| e.to_string())?;
+        }
+        saved.map(|bytes| (marker, bytes))
+    } else {
+        None
+    };
     phase(
         &directory,
         job,
@@ -1193,20 +1453,37 @@ async fn run_job(
     let config_path = state.config.config_path().to_path_buf();
     let candidate_lock = build_lock.clone();
     let build_network = network.clone();
-    let artifact = tokio::task::spawn_blocking(move || {
-        let artifact = source_build::build_candidate_locked(
+    let build_outcome = tokio::task::spawn_blocking(move || {
+        match source_build::build_candidate_locked(
             &root_build,
             env!("NUONO_BUILD_PROFILE"),
             Some(output),
             &candidate_lock,
             &config_path,
             &build_network,
-        )
-        .map_err(|e| format!("构建失败: {e:#}"))?;
-        Ok::<_, String>(artifact)
+        ) {
+            Ok(artifact) => Ok(artifact),
+            Err(error) => {
+                let failed = error
+                    .downcast_ref::<source_build::BuildFailure>()
+                    .map(|failure| failure.failed_extensions.clone())
+                    .unwrap_or_default();
+                Err((format!("构建失败: {error:#}"), failed))
+            }
+        }
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?;
+    let artifact = match build_outcome {
+        Ok(artifact) => artifact,
+        Err((message, failed_extensions)) => {
+            if let Some((marker, bytes)) = previous_disabled_marker {
+                let _ = fs::write(marker, bytes);
+            }
+            job.failed_extensions = failed_extensions;
+            return Err(message);
+        }
+    };
     if !job_is_applied(job, &artifact.sources) {
         return Err("构建清单没有包含任务选择的版本，未发布程序".into());
     }
@@ -1395,7 +1672,12 @@ async fn recover_source_locked(
                 return Err("Nuono 框架 HEAD 已被其他操作修改，已保留该版本".into());
             }
             if !current.eq_ignore_ascii_case(previous) {
-                git::run_git(root, &["checkout", "--detach", previous]).await?;
+                if let Some(branch) = &job.previous_branch {
+                    git::run_git(root, &["checkout", branch]).await?;
+                    git::run_git(root, &["reset", "--hard", previous]).await?;
+                } else {
+                    git::run_git(root, &["checkout", "--detach", previous]).await?;
+                }
             }
         }
         return Ok(());
@@ -1440,10 +1722,11 @@ pub(crate) fn health_attention(data: &FsPath) -> Result<Vec<(String, String, Str
             continue;
         }
         if job.phase == "failed" {
-            let title = if job.operation == "framework_checkout" {
-                "Nuono 框架版本切换失败".to_string()
-            } else {
-                format!("{} 的插件操作失败", job.plugin_id)
+            let title = match job.operation.as_str() {
+                "update_all" => "Nuono 联合更新失败".to_string(),
+                "framework_checkout" => "Nuono 框架版本切换失败".to_string(),
+                "enable" => format!("{} 恢复编译失败", job.plugin_id),
+                _ => format!("{} 的插件操作失败", job.plugin_id),
             };
             result.push((
                 format!("plugin-job:{}", job.id),
@@ -1457,10 +1740,10 @@ pub(crate) fn health_attention(data: &FsPath) -> Result<Vec<(String, String, Str
                 publication.as_ref(),
             )
         {
-            let title = if job.operation == "framework_checkout" {
-                "Nuono 框架等待重启生效".to_string()
-            } else {
-                format!("{} 等待重启生效", job.plugin_id)
+            let title = match job.operation.as_str() {
+                "update_all" => "Nuono 联合更新等待重启生效".to_string(),
+                "framework_checkout" => "Nuono 框架等待重启生效".to_string(),
+                _ => format!("{} 等待重启生效", job.plugin_id),
             };
             result.push((
                 format!("plugin-job:{}", job.id),
@@ -1489,6 +1772,7 @@ mod tests {
             updated_at: "2026-01-01".into(),
             repo_url: None,
             previous_commit: None,
+            previous_branch: None,
             target_commit: None,
             expected_source_commit: None,
             source_switched: Some(false),
@@ -1497,6 +1781,7 @@ mod tests {
             previously_enabled: false,
             expected: None,
             artifact: None,
+            failed_extensions: Vec::new(),
             owner_pid: std::process::id(),
             log: String::new(),
         }

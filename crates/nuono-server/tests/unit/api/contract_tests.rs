@@ -89,9 +89,15 @@ impl Fixture {
         }
         .unwrap();
         let adapter_manager = Arc::new(nuono_core::adapter::AdapterManager::new());
+        let web_dist = crate::web_dist::WebDistManager::new(
+            paths.data.clone(),
+            paths.web_dist.clone(),
+            config.clone(),
+        );
         let state = AppState {
             db: db.clone(),
             paths,
+            web_dist,
             operations: crate::operations::OperationsMonitor::new(),
             identity_assets_lock: Arc::new(Mutex::new(())),
             asset_uploads: crate::asset_uploads::AssetUploads::new(),

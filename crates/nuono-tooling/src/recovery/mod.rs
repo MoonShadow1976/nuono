@@ -24,6 +24,9 @@ pub struct StoreJob {
     pub updated_at: String,
     pub repo_url: Option<String>,
     pub previous_commit: Option<String>,
+    /// 切换前所在的分支名（用于框架或扩展失败回滚时恢复分支而非落入游离态）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_branch: Option<String>,
     /// 显式指定的目标 Commit SHA；旧版任务记录中无此字段。
     #[serde(default)]
     pub target_commit: Option<String>,
@@ -39,6 +42,9 @@ pub struct StoreJob {
     /// 本次任务构建出的不可变候选应用产物信息（含完整的插件组合与二进制校验和）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<source_build::BuildArtifact>,
+    /// 编译阶段由 `rustc` 精准归因的失败扩展列表，供界面展示与一键暂禁隔离。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_extensions: Vec<source_build::FailedExtension>,
     #[serde(default)]
     pub owner_pid: u32,
     #[serde(default)]
@@ -160,7 +166,11 @@ pub fn recover_update(target: &FsPath, job: &StoreJob) -> Result<(), String> {
     }
     if run(&["status", "--porcelain", "--untracked-files=all"])?
         .lines()
-        .any(|line| !line.is_empty() && line != "?? .nuono-pin")
+        .any(|line| {
+            !line.is_empty()
+                && line != "?? .nuono-pin"
+                && line != format!("?? {}", source_build::DISABLED_MARKER)
+        })
     {
         return Err("源码存在本地修改，已保留修改；请在终端核对后恢复版本".into());
     }

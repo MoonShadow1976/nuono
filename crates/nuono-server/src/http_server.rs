@@ -307,10 +307,19 @@ async fn spa_fallback(
     if uri.path() == "/api" || uri.path().starts_with("/api/") {
         return api::not_found().await.into_response();
     }
-    let static_dir = crate::release::static_dir()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| state.paths.web_dist.clone());
-    serve_spa(&static_dir, uri, &headers).await
+    if let Some(static_dir) = state.web_dist.active_dir() {
+        serve_spa(&static_dir, uri, &headers).await
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/html; charset=utf-8"),
+            )],
+            state.web_dist.unavailable_html(),
+        )
+            .into_response()
+    }
 }
 
 /// 判断是否为 Trunk 输出的带内容哈希指纹的根级静态资源（可长期不可变缓存）。

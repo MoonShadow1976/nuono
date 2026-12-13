@@ -616,13 +616,28 @@ pub fn run(root: &Path, profile: &str) -> Result<()> {
         .prefix("nuono-source-startup-")
         .tempdir()?;
     let directory = temporary.path();
-    for name in [
-        "crates",
-        ".cargo",
-        "nuono-hub/dist",
-        "xtask/fixtures/adapter-host",
-    ] {
+    for name in ["crates", ".cargo", "xtask/fixtures/adapter-host"] {
         copy_tree(&root.join(name), &directory.join(name), &["target", "logs"])?;
+    }
+    let fixture_dist = directory.join("nuono-hub/dist");
+    if root.join("nuono-hub/dist/index.html").is_file() {
+        copy_tree(
+            &root.join("nuono-hub/dist"),
+            &fixture_dist,
+            &["target", "logs"],
+        )?;
+    } else {
+        fs::create_dir_all(&fixture_dist)?;
+        fs::write(
+            fixture_dist.join("index.html"),
+            "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/main-fixture.css\"><link rel=\"preload\" href=\"/app-fixture_bg.wasm\" as=\"fetch\"></head><body><script type=\"module\">import init from '/app-fixture.js';</script></body></html>",
+        )?;
+        fs::write(fixture_dist.join("main-fixture.css"), "body{}")?;
+        fs::write(
+            fixture_dist.join("app-fixture.js"),
+            "export default function(){}",
+        )?;
+        fs::write(fixture_dist.join("app-fixture_bg.wasm"), b"\0asm\x01\0\0\0")?;
     }
     for name in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE"] {
         fs::copy(root.join(name), directory.join(name))?;

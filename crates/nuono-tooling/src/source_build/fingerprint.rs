@@ -162,7 +162,12 @@ fn directory_contains_symlink(path: &Path) -> Result<bool> {
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
         let name = entry.file_name();
-        if name == ".git" || name == "target" || name == ".nuono-pin" || name == ".DS_Store" {
+        if name == ".git"
+            || name == "target"
+            || name == ".nuono-pin"
+            || name == super::DISABLED_MARKER
+            || name == ".DS_Store"
+        {
             continue;
         }
         let kind = entry.file_type()?;

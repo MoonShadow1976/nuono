@@ -129,12 +129,66 @@ pub(crate) async fn independent_repository(target: &FsPath) -> Result<(), String
 pub(crate) use nuono_tooling::git::independent_repository_sync;
 
 pub(crate) async fn source_dirty(target: &FsPath) -> Result<bool, String> {
+    let disabled = format!("?? {}", crate::source_build::DISABLED_MARKER);
     Ok(
         run_git(target, &["status", "--porcelain", "--untracked-files=all"])
             .await?
             .lines()
-            .any(|line| !line.is_empty() && line != "?? .nuono-pin"),
+            .any(|line| !line.is_empty() && line != "?? .nuono-pin" && line != disabled),
     )
+}
+
+/// 读取当前仓库所处的本地分支名；处于游离 HEAD 时返回 `None`。
+pub(crate) async fn current_branch(target: &FsPath) -> Option<String> {
+    run_git(target, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .await
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+/// 推导 `origin` 远端的默认分支名与完整追踪引用（优先 `origin/HEAD`，其次 `main`/`master`）。
+pub(crate) async fn resolve_default_origin_branch(target: &FsPath) -> Option<(String, String)> {
+    if let Ok(sym) = run_git(
+        target,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    )
+    .await
+    {
+        let trimmed = sym.trim();
+        if let Some(branch) = trimmed.strip_prefix("origin/")
+            && !branch.is_empty()
+        {
+            let reference = format!("refs/remotes/origin/{branch}");
+            if run_git(
+                target,
+                &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
+            )
+            .await
+            .is_ok()
+            {
+                return Some((branch.to_string(), reference));
+            }
+        }
+    }
+    for branch in ["main", "master"] {
+        let reference = format!("refs/remotes/origin/{branch}");
+        if run_git(
+            target,
+            &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
+        )
+        .await
+        .is_ok()
+        {
+            return Some((branch.to_string(), reference));
+        }
+    }
+    None
 }
 
 pub(crate) async fn current_commit(target: &FsPath) -> Result<String, String> {

@@ -23,7 +23,54 @@ pub use artifacts::{
     public_binary, read_publication, recover_publications, rollback_candidate, same_artifact,
     same_sources, try_reuse_published_binary, verify_publication,
 };
+pub use cargo_build::{BuildFailure, FailedExtension};
 pub use fingerprint::workspace_source_fingerprint;
+
+/// 暂禁编译标记文件：存在该文件的源码扩展将跳过编译链接，但完整保留源码与业务数据。
+pub const DISABLED_MARKER: &str = ".nuono-disabled";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct DisabledMarkerPayload {
+    reason: String,
+    disabled_at: String,
+}
+
+/// 判断源码扩展目录是否已被暂时隔离（跳过编译）。
+#[must_use]
+pub fn is_source_disabled(dir: &Path) -> bool {
+    dir.join(DISABLED_MARKER).is_file()
+}
+
+/// 读取源码扩展被暂时隔离的原因说明。
+#[must_use]
+pub fn disabled_source_reason(dir: &Path) -> Option<String> {
+    let content = fs::read_to_string(dir.join(DISABLED_MARKER)).ok()?;
+    if let Ok(payload) = serde_json::from_str::<DisabledMarkerPayload>(&content) {
+        let reason = payload.reason.trim();
+        return (!reason.is_empty()).then(|| reason.to_owned());
+    }
+    let trimmed = content.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// 为不兼容扩展写入暂禁编译标记（保留源码、配置与数据目录）。
+pub fn disable_source(dir: &Path, reason: &str) -> Result<()> {
+    let payload = DisabledMarkerPayload {
+        reason: reason.trim().to_owned(),
+        disabled_at: chrono::Utc::now().to_rfc3339(),
+    };
+    durable_json(&dir.join(DISABLED_MARKER), &payload)
+}
+
+/// 移除扩展的暂禁编译标记，恢复参与统一构建。
+pub fn enable_source(dir: &Path) -> Result<()> {
+    let marker = dir.join(DISABLED_MARKER);
+    match fs::remove_file(&marker) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("无法移除暂禁标记: {}", marker.display())),
+    }
+}
 use std::{
     fs,
     io::{BufRead, BufReader, Read},
@@ -257,7 +304,12 @@ pub fn source_identity(path: &Path) -> Result<SourcePlugin> {
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
             let name = entry.file_name();
-            if name == ".git" || name == "target" || name == ".nuono-pin" || name == ".DS_Store" {
+            if name == ".git"
+                || name == "target"
+                || name == ".nuono-pin"
+                || name == DISABLED_MARKER
+                || name == ".DS_Store"
+            {
                 continue;
             }
             let kind = entry.file_type()?;
@@ -663,6 +715,9 @@ fn discover_sources(root: &Path, kind: SourceKind) -> Result<Vec<(String, PathBu
             .with_context(|| format!("无法检查插件候选路径: {}", path.display()))?
             .is_dir()
         {
+            continue;
+        }
+        if is_source_disabled(&path) {
             continue;
         }
         let manifest_path = path.join("Cargo.toml");
@@ -1216,8 +1271,24 @@ fn build_prepared_application_locked(
         "Cargo 编译宿主与插件",
         "Cargo 正在编译宿主与插件，请等待",
     );
-    let binary = cargo_build::run(&mut command, &project.join("Cargo.toml"), output)
-        .context("应用构建失败")?;
+    let selected_extensions: Vec<cargo_build::SelectedExtension> = prepared
+        .selected
+        .iter()
+        .zip(prepared.sources.iter())
+        .map(|((_, dir), source)| cargo_build::SelectedExtension {
+            kind: source.kind,
+            id: source.id.clone(),
+            package: source.package.clone(),
+            dir: dir.clone(),
+        })
+        .collect();
+    let binary = cargo_build::run(
+        &mut command,
+        &project.join("Cargo.toml"),
+        selected_extensions,
+        output,
+    )
+    .context("应用构建失败")?;
     compilation.finish();
     let validation = crate::startup_progress::Stage::new("校验构建来源并冻结候选产物");
     ensure!(

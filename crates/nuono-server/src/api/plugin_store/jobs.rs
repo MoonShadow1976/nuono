@@ -1,9 +1,13 @@
-//! 持久化源码插件操作任务（安装、更新、卸载、重试、重启）的 HTTP 接口。
+//! 持久化源码插件操作任务（安装、更新、联合更新、卸载、恢复编译、重试、重启）的 HTTP 接口。
 use super::{
     ApiResponse, AppState, InstallBody, Json, LinkInstallBody, OpenApiRouter, Path, State, context,
     routes,
 };
-use crate::source_operations::jobs::{self, StoreJob, StoreJobs};
+use crate::source_build::SourceKind;
+use crate::source_operations::{
+    jobs::{self, StoreJob, StoreJobs},
+    update_all::{self, IsolateExtension},
+};
 use serde::Deserialize;
 
 pub(super) fn router() -> OpenApiRouter<AppState> {
@@ -12,6 +16,8 @@ pub(super) fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(install_from_repo))
         .routes(routes!(install))
         .routes(routes!(update))
+        .routes(routes!(update_all_route))
+        .routes(routes!(enable_extension))
         .routes(routes!(uninstall))
         .routes(routes!(retry))
         .routes(routes!(restart))
@@ -20,6 +26,37 @@ pub(super) fn router() -> OpenApiRouter<AppState> {
 struct JobQuery {
     log_id: Option<String>,
 }
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = api::plugin_store::IsolateExtensionBody)]
+struct IsolateExtensionBody {
+    #[serde(default)]
+    #[schema(value_type = crate::source_schemas::SourceKindSchema)]
+    kind: SourceKind,
+    id: String,
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Deserialize, Default, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = api::plugin_store::UpdateAllBody)]
+struct UpdateAllBody {
+    /// 需要本次联合更新时暂时隔离（跳过编译、保留源码与数据）的不兼容扩展。
+    #[serde(default)]
+    isolate_extensions: Vec<IsolateExtensionBody>,
+}
+
+#[derive(Deserialize, Default, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = api::plugin_store::RetryJobBody)]
+struct RetryJobBody {
+    /// 是否将上次构建失败报告的不兼容扩展暂时跳过编译后继续执行原更新任务。
+    #[serde(default)]
+    isolate_failed: bool,
+}
+
 #[utoipa::path(get, path="/store/jobs", operation_id="plugin_store_jobs", tag="plugin_store", params(("log_id"=Option<String>,Query,description="只读取这一项任务的日志，最多256KiB")), responses((status=200, body=ApiResponse<StoreJobs>)))]
 async fn list_jobs(
     State(state): State<AppState>,
@@ -61,6 +98,37 @@ async fn update(
         Err(error) => ApiResponse::from_err(&error.0),
     }
 }
+/// 事务性联合更新 Nuono 框架与全部已安装源码扩展，并在统一编译通过后等待重启生效。
+#[utoipa::path(post, path="/store/update-all", operation_id="plugin_store_update_all", tag="plugin_store", request_body=UpdateAllBody, responses((status=200, body=ApiResponse<crate::source_schemas::StoreJobSchema>)))]
+async fn update_all_route(
+    State(state): State<AppState>,
+    Json(payload): Json<UpdateAllBody>,
+) -> crate::api::ApiReply<StoreJob> {
+    let isolate_extensions = payload
+        .isolate_extensions
+        .into_iter()
+        .map(|item| IsolateExtension {
+            kind: item.kind,
+            id: item.id,
+            reason: item.reason,
+        })
+        .collect();
+    match update_all::submit_update_all(context(&state), isolate_extensions).await {
+        Ok(job) => ApiResponse::ok(job),
+        Err(error) => ApiResponse::from_err(&error.0),
+    }
+}
+/// 解除不兼容扩展的暂禁编译状态并重新触发统一构建。
+#[utoipa::path(post, path="/store/enable/{id}", operation_id="plugin_store_enable", tag="plugin_store", params(("id"=String,Path)), responses((status=200, body=ApiResponse<crate::source_schemas::StoreJobSchema>)))]
+async fn enable_extension(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> crate::api::ApiReply<StoreJob> {
+    match jobs::submit_enable(context(&state), id).await {
+        Ok(job) => ApiResponse::ok(job),
+        Err(error) => ApiResponse::from_err(&error.0),
+    }
+}
 #[utoipa::path(delete, path="/store/uninstall/{id}", operation_id="plugin_store_uninstall", tag="plugin_store", params(("id"=String,Path)), responses((status=200, body=ApiResponse<crate::source_schemas::StoreJobSchema>)))]
 async fn uninstall(
     State(state): State<AppState>,
@@ -71,12 +139,13 @@ async fn uninstall(
         Err(error) => ApiResponse::from_err(&error.0),
     }
 }
-#[utoipa::path(post, path="/store/jobs/{id}/retry", operation_id="plugin_store_job_retry", tag="plugin_store", params(("id"=String,Path)), responses((status=200, body=ApiResponse<crate::source_schemas::StoreJobSchema>)))]
+#[utoipa::path(post, path="/store/jobs/{id}/retry", operation_id="plugin_store_job_retry", tag="plugin_store", request_body=RetryJobBody, params(("id"=String,Path)), responses((status=200, body=ApiResponse<crate::source_schemas::StoreJobSchema>)))]
 async fn retry(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Json(payload): Json<RetryJobBody>,
 ) -> crate::api::ApiReply<StoreJob> {
-    match jobs::retry(context(&state), id).await {
+    match jobs::retry(context(&state), id, payload.isolate_failed).await {
         Ok(value) => ApiResponse::ok(value),
         Err(error) => ApiResponse::from_err(&error.0),
     }
