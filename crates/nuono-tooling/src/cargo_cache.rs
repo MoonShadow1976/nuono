@@ -1,6 +1,5 @@
 //! 在执行故障恢复或缓存清理前，对 Cargo 的构建产物目录与中间目录加排他锁。
 use anyhow::{Context, Result, ensure};
-use fs2::FileExt;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -97,7 +96,7 @@ pub fn lock_build_directories(target: &Path) -> Result<BuildLocks> {
                 .write(true)
                 .open(&path)
                 .with_context(|| format!("无法读取构建锁：{}", path.display()))?;
-            file.try_lock_exclusive()
+            file.try_lock()
                 .with_context(|| format!("构建正在运行，请完成后再操作：{}", path.display()))?;
             files.push(file);
         }

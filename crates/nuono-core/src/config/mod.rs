@@ -29,7 +29,6 @@ pub mod schema;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use validator::Validate;
 
 use crate::error::{NuonoError, Result};
 pub use nuono_app::image_output::ImageOutputSettings;
@@ -42,7 +41,7 @@ pub use schema::{
 };
 
 /// Nuono 全局运行期配置
-#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NuonoConfig {
     pub host: String,
     pub port: u16,
@@ -516,7 +515,7 @@ pub use nuono_app::settings::DatabaseConfig;
 
 pub use nuono_app::settings::AIConfig;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityConfig {
     #[serde(default)]
     pub ws_token: String,
@@ -578,18 +577,18 @@ impl Default for SecurityConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, Validate)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TelegramConfig {
     pub enabled: bool,
     pub token: Option<String>,
     pub api_base_url: String,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, Default, Validate)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DiscordConfig {
     pub enabled: bool,
     pub token: Option<String>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, Default, Validate)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct FeishuConfig {
     pub enabled: bool,
     pub app_id: Option<String>,
@@ -600,7 +599,7 @@ pub struct FeishuConfig {
     #[serde(default)]
     pub encrypt_key: Option<String>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QqOfficialConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -656,7 +655,7 @@ impl Default for QqOfficialConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpstreamConfig {
     pub reconnect_interval_secs: u64,
@@ -672,7 +671,7 @@ impl Default for UpstreamConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricsConfig {
     #[serde(default = "default_metrics_enabled")]
     pub enabled: bool,
@@ -700,7 +699,7 @@ fn default_metrics_enabled() -> bool {
 ///
 /// `registration_enabled` 单独控制开放注册：关闭时只有管理员能在管理面建号，
 /// 开启时任何人都可以自助注册。两个开关独立，因为关闭自助注册的部署同样需要找回密码与改邮箱等邮件功能。
-#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MailConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -882,10 +881,7 @@ impl NuonoConfig {
     }
 
     pub fn validate(&self) -> std::result::Result<(), Vec<String>> {
-        let mut errors = Validate::validate(self)
-            .err()
-            .map(|e| vec![e.to_string()])
-            .unwrap_or_default();
+        let mut errors = Vec::new();
 
         if let Err(error) = self.image_output.validate() {
             errors.push(error.to_string());

@@ -6,7 +6,6 @@
 //! 取消构建时会强杀所属子进程组，同时保留构建日志供排障恢复。
 
 use anyhow::{Context, Result, ensure};
-use fs2::FileExt;
 
 // 通过 `include_str!` 内嵌构建辅助源码，确保辅助脚本变更时 Cargo 也会自动重编启动器；
 // 生成的应用工程会写入同一份辅助脚本，并读取应用自身独立的 `Cargo.lock`。
@@ -1156,7 +1155,7 @@ pub struct ApplicationBuildLock {
 impl Drop for ApplicationBuildLock {
     fn drop(&mut self) {
         // fork/exec 出的子进程可能会短暂继承该文件描述符；在关闭句柄前显式解锁，避免锁被子进程意外延续。
-        let _ = FileExt::unlock(&self._file);
+        let _ = self._file.unlock();
     }
 }
 pub fn application_lock(root: &Path) -> Result<ApplicationBuildLock> {
@@ -1176,14 +1175,14 @@ fn application_lock_mode(root: &Path, nonblocking: bool) -> Result<Option<Applic
         .write(true)
         .open(project.join("build.lock"))?;
     if nonblocking {
-        if let Err(error) = lock.try_lock_exclusive() {
-            if error.kind() == std::io::ErrorKind::WouldBlock {
-                return Ok(None);
+        if let Err(error) = lock.try_lock() {
+            match error {
+                std::fs::TryLockError::WouldBlock => return Ok(None),
+                std::fs::TryLockError::Error(error) => return Err(error.into()),
             }
-            return Err(error.into());
         }
     } else {
-        lock.lock_exclusive()?;
+        lock.lock()?;
     }
     Ok(Some(ApplicationBuildLock {
         target,

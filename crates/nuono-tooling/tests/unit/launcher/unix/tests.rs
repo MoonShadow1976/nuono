@@ -153,14 +153,13 @@ fn fixture_entry() {
     match mode {
         "restart" => {
             // 模拟业务服务持有的数据文件锁和监听端口：新一代子进程必须等旧工作进程彻底退出释放资源后才能成功获取。
-            use fs2::FileExt;
             let lease = fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .write(true)
                 .open(root.join("lease"))
                 .unwrap();
-            lease.try_lock_exclusive().unwrap();
+            lease.try_lock().unwrap();
             if std::env::var("NUONO_TEST_LAUNCHER_FIRST").unwrap() == "yes" {
                 let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 fs::write(root.join("port"), socket.local_addr().unwrap().to_string()).unwrap();

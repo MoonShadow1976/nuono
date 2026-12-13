@@ -560,8 +560,10 @@ pub fn inspect_upload(
         let manifest: Manifest = serde_json::from_slice(&bytes).map_err(OpError::invalid)?;
         validate_manifest(&manifest).map_err(OpError::invalid)?;
         let required = manifest.files.iter().map(|f| f.size).sum::<u64>();
-        if fs2::available_space(&stage).map_err(ioerr)? < required.saturating_add(64 * 1024 * 1024)
-        {
+        let available = nuono_core::core::system_monitor::disk_space(&stage)
+            .map(|space| space.available_bytes)
+            .ok_or_else(|| ioerr(std::io::Error::other("无法读取目标磁盘剩余空间")))?;
+        if available < required.saturating_add(64 * 1024 * 1024) {
             return Err(OpError::conflict(
                 "磁盘空间不足以展开迁移包，请清理构建缓存或使用更大磁盘后重试",
             ));

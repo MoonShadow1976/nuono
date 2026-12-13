@@ -34,7 +34,7 @@ fn discovers_custom_profiles_targets_and_both_lock_types_without_visiting_build_
                 .open(profile.join(name))
                 .unwrap();
             assert!(
-                file.try_lock_exclusive().is_err(),
+                file.try_lock().is_err(),
                 "unlocked {}",
                 profile.join(name).display()
             );
@@ -58,10 +58,10 @@ fn startup_recovery_refuses_custom_profiles_and_shared_cache_locks() {
             .write(true)
             .open(path)
             .unwrap();
-        file.lock_exclusive().unwrap();
+        file.lock().unwrap();
         let error = crate::recovery::recover_before_build(root.path()).unwrap_err();
         assert!(error.contains("构建正在运行"), "{error}");
-        FileExt::unlock(&file).unwrap();
+        file.unlock().unwrap();
         crate::recovery::recover_before_build(root.path()).unwrap();
     }
 }

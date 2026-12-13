@@ -31,7 +31,7 @@ image = { version = "0.25", default-features = false }
 cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "shape-run-cache"], optional = true }
 libblur = { version = "0.24", optional = true }
 resvg = { version = "0.51", default-features = false, optional = true }
-thiserror = "2"
+thiserror = { workspace = true }
 
 [lints.rust]
 unsafe_code = "forbid"

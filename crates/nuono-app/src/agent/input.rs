@@ -7,7 +7,6 @@ use nuono_domain::{
     FileSource, IdentityKind, IdentityRef, IdentityScheme, MessageSegment, Platform,
 };
 use serde::{Deserialize, Serialize};
-use validator::ValidateUrl;
 
 use crate::ai::ChatMessage;
 
@@ -140,7 +139,8 @@ fn usable_image_url(url: &str) -> bool {
             let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
             !authority.contains('@') && !rest.contains('\\')
         })
-        && url.validate_url()
+        && url::Url::parse(url)
+            .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https") && parsed.has_host())
 }
 
 /// 序列化后存放在会话历史 `content` 列中的用户消息记录。

@@ -69,10 +69,10 @@ croner = "5.0.0"
 
 # 数据库
 sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "with-chrono", "with-json", "sqlite-use-returning-for-3_35"] }
-fs2 = "0.4.3"
 
 # Web 与 HTTP/WS
 axum = { version = "0.8", features = ["ws", "multipart"] }
+http = "1.1"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["cors", "fs", "trace", "sensitive-headers", "request-id", "set-header", "compression-gzip", "compression-br"] }
 reqwest = { version = "0.13", features = ["json", "stream"] }
@@ -89,7 +89,6 @@ utoipa-swagger-ui = { version = "=10.0.2", features = ["axum", "vendored"] }
 toml = { version = "1.1" }
 
 # 校验与 Schema
-validator = { version = "0.21", features = ["derive"] }
 schemars = "1.2.3"
 # 工具 schema 在离线环境下编译，解析引用时禁止读取本地文件或请求远程 URL。
 jsonschema = { version = "0.65.0", default-features = false }
@@ -105,11 +104,12 @@ hmac = "0.13"
 sha2 = "0.11"
 ipnet = "2.11"
 if-addrs = "0.16"
-once_cell = "1.19"
+tempfile = "3"
 unicode-segmentation = "1.12"
 unicode-width = "0.2"
 
 # 日志与观测
+sysinfo = { version = "0.40", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt", "time", "local-time"] }
 tracing-appender = { version = "0.2" }
 
@@ -129,7 +129,7 @@ lettre = { version = "0.11.23", default-features = false, features = [
     "hostname",
     "smtp-transport",
     "tokio1",
-    "tokio1-native-tls",
+    "tokio1-rustls-tls",
 ] }
 
 # 过程宏

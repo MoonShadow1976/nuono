@@ -283,8 +283,8 @@ impl InteractiveSession {
 }
 
 /// 全局会话管理器单例
-static SESSION_MANAGER: once_cell::sync::Lazy<Arc<SessionManager>> =
-    once_cell::sync::Lazy::new(|| Arc::new(SessionManager::new()));
+static SESSION_MANAGER: std::sync::LazyLock<Arc<SessionManager>> =
+    std::sync::LazyLock::new(|| Arc::new(SessionManager::new()));
 
 /// 获取全局会话管理器实例
 pub fn global_session_manager() -> Arc<SessionManager> {

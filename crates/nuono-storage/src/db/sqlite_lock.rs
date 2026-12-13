@@ -18,7 +18,7 @@ pub struct SqliteDatabaseLock {
 impl SqliteDatabaseLock {
     pub fn acquire_shared(database_path: &Path) -> Result<Self> {
         let file = open_lock_file(database_path)?;
-        fs2::FileExt::try_lock_shared(&file).map_err(|error| {
+        file.try_lock_shared().map_err(|error| {
             NuonoError::DatabaseConnection(format!("SQLite 数据库正在恢复，无法打开: {error}"))
         })?;
         Ok(Self {
@@ -28,7 +28,7 @@ impl SqliteDatabaseLock {
 
     pub fn acquire_exclusive(database_path: &Path) -> Result<Self> {
         let file = open_lock_file(database_path)?;
-        fs2::FileExt::try_lock_exclusive(&file).map_err(|error| {
+        file.try_lock().map_err(|error| {
             NuonoError::DatabaseConnection(format!(
                 "SQLite 数据库仍被 Nuono 实例使用，拒绝恢复: {error}"
             ))

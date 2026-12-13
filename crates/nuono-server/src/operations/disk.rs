@@ -1,5 +1,4 @@
 use super::{AppState, OperationsMonitor};
-use fs2::FileExt;
 use nuono_core::core::system_monitor::{DiskSpace, disk_space};
 use serde::Serialize;
 use std::{
@@ -209,7 +208,7 @@ fn acquire(path: &Path) -> Result<fs::File, String> {
         .write(true)
         .open(path)
         .map_err(|_| "无法读取构建锁，已取消清理".to_string())?;
-    lock.try_lock_exclusive()
+    lock.try_lock()
         .map_err(|_| "构建正在运行，请完成后再清理缓存".to_string())?;
     Ok(lock)
 }

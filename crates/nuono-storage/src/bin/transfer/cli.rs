@@ -125,9 +125,27 @@ fn lease(data: &Path) -> Result<File> {
         .create(true)
         .truncate(false)
         .open(data.join(".nuono-service.lock"))?;
-    fs2::FileExt::try_lock_exclusive(&file)
+    file.try_lock()
         .map_err(|_| "stop the Nuono host before maintenance")?;
     Ok(file)
+}
+
+fn available_space(path: &Path) -> Result<u64> {
+    let mut existing = path.to_path_buf();
+    while !existing.exists() {
+        if !existing.pop() {
+            return Err("unable to resolve filesystem for target path".into());
+        }
+    }
+    let canonical = existing.canonicalize()?;
+    let disks = sysinfo::Disks::new_with_refreshed_list()
+        .map_err(|error| format!("unable to inspect filesystem space: {error}"))?;
+    disks
+        .iter()
+        .filter(|disk| canonical.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().components().count())
+        .map(|disk| disk.available_space())
+        .ok_or_else(|| "unable to determine target filesystem space".into())
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
@@ -319,7 +337,7 @@ pub async fn run() -> Result<()> {
                 .chain(manifest.external.iter().flat_map(|a| a.files.iter()))
                 .try_fold(0_u64, |sum, f| sum.checked_add(f.size))
                 .ok_or("asset size overflow")?;
-            if fs2::available_space(&data)? < required.saturating_add(16 * 1024 * 1024) {
+            if available_space(&data)? < required.saturating_add(16 * 1024 * 1024) {
                 return Err("insufficient target filesystem space for staged assets".into());
             }
             persist(

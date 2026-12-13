@@ -1,5 +1,4 @@
 //! 数据目录进程级独占文件锁，贯穿整个服务端生命周期（含启动前的数据恢复阶段）。
-use fs2::FileExt;
 use std::{
     fs::{File, OpenOptions},
     path::Path,
@@ -35,7 +34,7 @@ impl ServiceLease {
             .read(true)
             .write(true)
             .open(&path)?;
-        file.try_lock_exclusive().map_err(|error| {
+        file.try_lock().map_err(|error| {
             anyhow::anyhow!(
                 "无法独占数据目录 {}：可能已有 Nuono 服务运行（{}）",
                 data.display(),

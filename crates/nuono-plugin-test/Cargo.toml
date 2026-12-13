@@ -14,7 +14,7 @@ nuono-storage = { workspace = true, default-features = false, features = ["sqlit
 anyhow.workspace = true
 async-trait.workspace = true
 serde_json.workspace = true
-tempfile = "3"
+tempfile = { workspace = true }
 tracing.workspace = true
 
 [dev-dependencies]

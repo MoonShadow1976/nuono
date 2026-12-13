@@ -1,9 +1,8 @@
 //! 部署配置与运行时设置的数据结构定义，具体的持久化由数据库存储层和配置文件适配器实现。
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use validator::Validate;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatabaseConfig {
     pub url: String,
     pub max_connections: u32,
@@ -78,7 +77,7 @@ pub fn reject_startup_patch(settings: &Value) -> Result<(), nuono_error::NuonoEr
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AIConfig {
     #[serde(default)]
     pub assistant: crate::assistant::AssistantSettings,

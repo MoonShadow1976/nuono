@@ -20,11 +20,11 @@ fn clean_keeps_program_and_data_and_refuses_build_lock() {
     assert!(clean(root).is_err());
     assert!(root.join("target/debug/deps/lib.rlib").exists());
     // 同进程内并行运行的测试可能会 spawn 子进程并继承已打开的文件描述符；因此在 drop 前必须显式调用 `unlock` 释放文件锁。
-    FileExt::unlock(&lock).unwrap();
+    lock.unlock().unwrap();
     drop(lock);
     let cargo_lock = acquire(&root.join("target/debug/.cargo-lock")).unwrap();
     assert!(clean(root).is_err());
-    FileExt::unlock(&cargo_lock).unwrap();
+    cargo_lock.unlock().unwrap();
     drop(cargo_lock);
     assert_eq!(clean(root).unwrap().removed_directories, 1);
     assert!(root.join("data/important").exists());
@@ -44,7 +44,7 @@ fn custom_profiles_and_shared_build_cache_locks_block_all_cleanup() {
         let lock = acquire(&path).unwrap();
         assert!(clean(dir.path()).is_err(), "ignored active lock {relative}");
         assert!(dir.path().join("target/debug/deps/lib.rlib").exists());
-        FileExt::unlock(&lock).unwrap();
+        lock.unlock().unwrap();
     }
 }
 #[test]
