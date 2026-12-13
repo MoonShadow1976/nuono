@@ -1,5 +1,13 @@
 # 更新日志
 
+## v0.0.15（2026-12-14）
+
+### 新增能力
+
+- **新增纯 Rust 画布库 `crates/nuono-canvas`**：提供二维画布、图像合成、SVG 渲染与文字排版能力，统一替换 `nuono-core`、`nuono-plugin`、`nuono-server` 对 `image` 的直接依赖。
+- **扩展 AI 多模型厂商与联网能力**：新增 Anthropic、Gemini 原生协议支持，补充本地网页抓取与多厂商配置及前端图标（Groq、MiMo、Mistral、NVIDIA、Qianfan、StepFun、xAI）。
+- **完善角色与身份媒体能力**：增强角色媒体、身份资源上传及 AI 运行相关接口，并同步更新前端构建产物。
+
 ## v0.0.14（2026-12-12）
 
 ### 新增能力
