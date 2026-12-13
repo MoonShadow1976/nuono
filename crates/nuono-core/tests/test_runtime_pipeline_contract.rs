@@ -608,7 +608,7 @@ async fn status_card_records_consumed_input_and_successful_output_once() {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(source.strip_prefix("base64://").unwrap())
         .unwrap();
-    assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 1000);
+    assert_eq!(nuono_canvas::Image::decode(&bytes).unwrap().width(), 1000);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let stats = nuono_storage::status_stats::get_status_stats(

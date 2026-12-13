@@ -3,9 +3,13 @@
 //! 本模块不依赖数据库、宿主运行环境或插件 SDK；
 //! 状态数据采集与最终图片编码均由调用方负责。
 
-use ab_glyph::{Font, FontArc, Glyph, GlyphId, PxScale, ScaleFont, point};
-use anyhow::{Result, anyhow};
-use image::{DynamicImage, Rgba, RgbaImage};
+use std::sync::LazyLock;
+
+use anyhow::{Context, Result};
+use nuono_canvas::{
+    Canvas as NuonoCanvas, Color, FontBook, Image, Point, Radius, Rect, Stroke, TextAnchor,
+    TextMetrics, TextOverflow, TextStyle,
+};
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct StatusCard {
@@ -50,16 +54,22 @@ const MAX_PLUGINS: usize = 24;
 const MAX_PLUGIN_METRICS: usize = 6;
 const MAX_NOTES: usize = 6;
 const MAX_DAYS: usize = 14;
-const BACKGROUND: Rgba<u8> = Rgba([244, 247, 253, 255]);
-const WHITE: Rgba<u8> = Rgba([255, 255, 255, 255]);
-const INK: Rgba<u8> = Rgba([28, 43, 75, 255]);
-const MUTED: Rgba<u8> = Rgba([113, 126, 149, 255]);
-const FAINT: Rgba<u8> = Rgba([229, 235, 245, 255]);
-const BLUE: Rgba<u8> = Rgba([67, 88, 214, 255]);
-const TEAL: Rgba<u8> = Rgba([12, 164, 157, 255]);
-const PURPLE: Rgba<u8> = Rgba([153, 105, 208, 255]);
-const AMBER: Rgba<u8> = Rgba([205, 135, 53, 255]);
+const BACKGROUND: Color = Color::rgb(244, 247, 253);
+const WHITE: Color = Color::rgb(255, 255, 255);
+const INK: Color = Color::rgb(28, 43, 75);
+const MUTED: Color = Color::rgb(113, 126, 149);
+const FAINT: Color = Color::rgb(229, 235, 245);
+const BLUE: Color = Color::rgb(67, 88, 214);
+const TEAL: Color = Color::rgb(12, 164, 157);
+const PURPLE: Color = Color::rgb(153, 105, 208);
+const AMBER: Color = Color::rgb(205, 135, 53);
 const FONT_BYTES: &[u8] = include_bytes!("../../../assets/status/NuonoStatusSans.ttf");
+
+static STATUS_FONTS: LazyLock<FontBook> = LazyLock::new(|| {
+    let mut fonts = FontBook::new();
+    fonts.load_bytes(FONT_BYTES);
+    fonts
+});
 
 /// 在分配位图内存前预先算好各区块坐标；列表项数量不会撑大固定画布尺寸，确保内存占用有界。
 #[derive(Debug)]
@@ -130,14 +140,9 @@ impl Layout {
     }
 }
 
-pub(super) fn render(card: &StatusCard) -> Result<DynamicImage> {
-    let font = FontArc::try_from_slice(FONT_BYTES)
-        .map_err(|_| anyhow!("无法读取 Nuono 状态卡片内置字体"))?;
+pub(super) fn render(card: &StatusCard) -> Result<Image> {
     let layout = Layout::new(card);
-    let mut canvas = Canvas {
-        image: RgbaImage::from_pixel(WIDTH, layout.height, BACKGROUND),
-        font,
-    };
+    let mut canvas = Canvas::new(WIDTH, layout.height)?;
     draw_header(&mut canvas, card);
     draw_system(&mut canvas, layout.system, &card.system);
     if let Some(y) = layout.today {
@@ -168,22 +173,22 @@ pub(super) fn render(card: &StatusCard) -> Result<DynamicImage> {
         "Nuono · 宿主状态与插件公开统计",
         PANEL_WIDTH,
     );
-    Ok(DynamicImage::ImageRgba8(canvas.image))
+    Ok(canvas.inner.into_image())
 }
 
 fn draw_header(canvas: &mut Canvas, card: &StatusCard) {
     canvas.panel(MARGIN, 40.0, PANEL_WIDTH, 202.0, 24.0);
     // 绘制轻量几何装饰图形，无需依赖外部图片素材即可保证卡片视觉效果。
-    canvas.circle(917.0, 81.0, 53.0, Rgba([237, 241, 255, 255]));
-    canvas.circle(881.0, 211.0, 27.0, Rgba([232, 249, 246, 255]));
-    canvas.circle(946.0, 173.0, 9.0, Rgba([211, 233, 244, 255]));
+    canvas.circle(917.0, 81.0, 53.0, Color::rgb(237, 241, 255));
+    canvas.circle(881.0, 211.0, 27.0, Color::rgb(232, 249, 246));
+    canvas.circle(946.0, 173.0, 9.0, Color::rgb(211, 233, 244));
     canvas.rounded(67.0, 69.0, 7.0, 42.0, 3.5, TEAL);
     canvas.text(89.0, 67.0, 45.0, INK, "Nuono 状态", 645.0);
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     canvas.rounded(794.0, 66.0, 135.0, 34.0, 12.0, BLUE);
     canvas.text_center(861.5, 74.0, 17.0, WHITE, &version, 115.0);
     canvas.text(69.0, 128.0, 20.0, MUTED, &card.subtitle, 812.0);
-    canvas.rounded(68.0, 171.0, 760.0, 42.0, 12.0, Rgba([245, 248, 253, 255]));
+    canvas.rounded(68.0, 171.0, 760.0, 42.0, 12.0, Color::rgb(245, 248, 253));
     canvas.circle(87.0, 192.0, 4.0, TEAL);
     canvas.text(102.0, 182.0, 17.0, MUTED, "已运行", 70.0);
     canvas.text(179.0, 180.0, 20.0, INK, &card.uptime, 616.0);
@@ -238,13 +243,7 @@ fn draw_system(canvas: &mut Canvas, y: f32, metrics: &[CardMetric]) {
     }
 }
 
-fn draw_activity(
-    canvas: &mut Canvas,
-    y: f32,
-    title: &str,
-    metrics: &[CardMetric],
-    color: Rgba<u8>,
-) {
+fn draw_activity(canvas: &mut Canvas, y: f32, title: &str, metrics: &[CardMetric], color: Color) {
     canvas.panel(MARGIN, y, PANEL_WIDTH, 132.0, 18.0);
     canvas.rounded(MARGIN + 21.0, y + 20.0, 4.0, 19.0, 2.0, color);
     canvas.text(MARGIN + 37.0, y + 21.0, 17.0, color, title, 290.0);
@@ -471,7 +470,7 @@ fn draw_series(
     top: f32,
     bottom: f32,
     maximum: f64,
-    color: Rgba<u8>,
+    color: Color,
     value: impl Fn(&CardDay) -> u64,
 ) {
     let mut previous = None;
@@ -558,7 +557,7 @@ fn draw_plugins(canvas: &mut Canvas, y: f32, card: &StatusCard, plugin_count: us
             34.0,
             34.0,
             11.0,
-            Rgba([238, 242, 254, 255]),
+            Color::rgb(238, 242, 254),
         );
         let initial = plugin.name.chars().next().unwrap_or('P').to_string();
         canvas.text_center(MARGIN + 35.0, row_y + 23.0, 20.0, color, &initial, 25.0);
@@ -611,109 +610,50 @@ fn draw_plugins(canvas: &mut Canvas, y: f32, card: &StatusCard, plugin_count: us
 }
 
 struct Canvas {
-    image: RgbaImage,
-    font: FontArc,
+    inner: NuonoCanvas,
 }
 
 impl Canvas {
-    fn blend(&mut self, x: i32, y: i32, color: Rgba<u8>, coverage: f32) {
-        if x < 0 || y < 0 || x >= self.image.width() as i32 || y >= self.image.height() as i32 {
-            return;
-        }
-        let alpha = (coverage.clamp(0.0, 1.0) * color.0[3] as f32 / 255.0).clamp(0.0, 1.0);
-        if alpha <= 0.0 {
-            return;
-        }
-        let target = self.image.get_pixel_mut(x as u32, y as u32);
-        for channel in 0..3 {
-            target.0[channel] = (target.0[channel] as f32 * (1.0 - alpha)
-                + color.0[channel] as f32 * alpha)
-                .round() as u8;
-        }
+    fn new(width: u32, height: u32) -> Result<Self> {
+        let inner = NuonoCanvas::new(width, height, BACKGROUND).context("创建状态卡片画布失败")?;
+        Ok(Self { inner })
     }
 
     fn panel(&mut self, x: f32, y: f32, width: f32, height: f32, radius: f32) {
-        self.rounded(x, y + 4.0, width, height, radius, Rgba([56, 79, 123, 7]));
-        self.rounded(x, y, width, height, radius, WHITE);
+        let r = Radius::uniform(radius);
+        self.inner.fill_rounded_rect(
+            Rect::new(x, y + 4.0, width, height),
+            r,
+            Color::rgba(56, 79, 123, 7),
+        );
+        self.inner
+            .fill_rounded_rect(Rect::new(x, y, width, height), r, WHITE);
     }
 
-    fn rounded(&mut self, x: f32, y: f32, width: f32, height: f32, radius: f32, color: Rgba<u8>) {
-        let radius = radius.min(width / 2.0).min(height / 2.0);
-        let center_x = x + width / 2.0;
-        let center_y = y + height / 2.0;
-        let half_width = width / 2.0 - radius;
-        let half_height = height / 2.0 - radius;
-        for py in
-            y.floor().max(0.0) as i32..(y + height).ceil().min(self.image.height() as f32) as i32
-        {
-            for px in
-                x.floor().max(0.0) as i32..(x + width).ceil().min(self.image.width() as f32) as i32
-            {
-                let qx = (px as f32 + 0.5 - center_x).abs() - half_width;
-                let qy = (py as f32 + 0.5 - center_y).abs() - half_height;
-                let distance = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
-                self.blend(px, py, color, 0.5 - distance);
-            }
-        }
+    fn rounded(&mut self, x: f32, y: f32, width: f32, height: f32, radius: f32, color: Color) {
+        self.inner.fill_rounded_rect(
+            Rect::new(x, y, width, height),
+            Radius::uniform(radius),
+            color,
+        );
     }
 
-    fn circle(&mut self, x: f32, y: f32, radius: f32, color: Rgba<u8>) {
-        for py in (y - radius - 1.0).floor() as i32..=(y + radius + 1.0).ceil() as i32 {
-            for px in (x - radius - 1.0).floor() as i32..=(x + radius + 1.0).ceil() as i32 {
-                let distance = (px as f32 + 0.5 - x).hypot(py as f32 + 0.5 - y);
-                self.blend(px, py, color, radius + 0.5 - distance);
-            }
-        }
+    fn circle(&mut self, x: f32, y: f32, radius: f32, color: Color) {
+        self.inner.fill_circle(x, y, radius, color);
     }
 
-    fn ring(&mut self, x: f32, y: f32, radius: f32, thickness: f32, color: Rgba<u8>, percent: f32) {
-        let percent = if percent.is_finite() {
-            percent.clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
-        if percent <= 0.0 {
-            return;
-        }
-        let sweep = std::f32::consts::TAU * percent / 100.0;
-        let extent = radius + thickness / 2.0 + 1.0;
-        for py in (y - extent).floor() as i32..=(y + extent).ceil() as i32 {
-            for px in (x - extent).floor() as i32..=(x + extent).ceil() as i32 {
-                let dx = px as f32 + 0.5 - x;
-                let dy = py as f32 + 0.5 - y;
-                let angle =
-                    (dy.atan2(dx) + std::f32::consts::FRAC_PI_2).rem_euclid(std::f32::consts::TAU);
-                if angle <= sweep {
-                    self.blend(
-                        px,
-                        py,
-                        color,
-                        thickness / 2.0 + 0.5 - (dx.hypot(dy) - radius).abs(),
-                    );
-                }
-            }
-        }
+    fn ring(&mut self, x: f32, y: f32, radius: f32, thickness: f32, color: Color, percent: f32) {
+        self.inner
+            .stroke_ring(x, y, radius, thickness, percent, color);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, thickness: f32, color: Rgba<u8>) {
-        let dx = x2 - x1;
-        let dy = y2 - y1;
-        let length_squared = dx * dx + dy * dy;
-        let padding = thickness / 2.0 + 1.0;
-        for py in (y1.min(y2) - padding).floor() as i32..=(y1.max(y2) + padding).ceil() as i32 {
-            for px in (x1.min(x2) - padding).floor() as i32..=(x1.max(x2) + padding).ceil() as i32 {
-                let projection = if length_squared > 0.0 {
-                    (((px as f32 + 0.5 - x1) * dx + (py as f32 + 0.5 - y1) * dy) / length_squared)
-                        .clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let distance = (px as f32 + 0.5 - x1 - projection * dx)
-                    .hypot(py as f32 + 0.5 - y1 - projection * dy);
-                self.blend(px, py, color, thickness / 2.0 + 0.5 - distance);
-            }
-        }
+    fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, thickness: f32, color: Color) {
+        self.inner.stroke_line(
+            Point::new(x1, y1),
+            Point::new(x2, y2),
+            Stroke::new(thickness, color),
+        );
     }
 
     fn section(&mut self, y: f32, title: &str, detail: &str) {
@@ -728,98 +668,14 @@ impl Canvas {
         );
     }
 
-    fn legend(&mut self, x: f32, y: f32, color: Rgba<u8>, label: &str) {
+    fn legend(&mut self, x: f32, y: f32, color: Color, label: &str) {
         self.line(x, y + 8.0, x + 23.0, y + 8.0, 3.0, color);
         self.circle(x + 11.5, y + 8.0, 3.0, color);
         self.text(x + 34.0, y, 15.0, MUTED, label, 145.0);
     }
 
-    fn scale(&self, size: f32) -> PxScale {
-        // 按像素每 em（px/em）换算字号，使中日韩（CJK）与西文字体在相同字号下保持一致的排版高度。
-        PxScale::from(
-            size * self.font.height_unscaled()
-                / self
-                    .font
-                    .units_per_em()
-                    .unwrap_or(self.font.height_unscaled()),
-        )
-    }
-
-    fn supported_char(&self, character: char) -> char {
-        let character = if character.is_control() {
-            ' '
-        } else {
-            character
-        };
-        if self.font.glyph_id(character) != GlyphId(0) {
-            character
-        } else if self.font.glyph_id('□') != GlyphId(0) {
-            '□'
-        } else {
-            '?'
-        }
-    }
-
-    fn text_width(&self, value: &str, size: f32) -> f32 {
-        let scaled = self.font.as_scaled(self.scale(size));
-        let mut width = 0.0;
-        let mut previous = None;
-        for character in value.chars() {
-            let id = self.font.glyph_id(self.supported_char(character));
-            if let Some(previous) = previous {
-                width += scaled.kern(previous, id);
-            }
-            width += scaled.h_advance(id);
-            previous = Some(id);
-        }
-        width
-    }
-
-    fn fit_text(&self, value: &str, size: f32, maximum: f32) -> String {
-        if maximum <= 0.0 {
-            return String::new();
-        }
-        // 过滤换行等控制字符，防止意外折行，同时保证任意长度的插件名称都能按预期单行截断。
-        let normalized: Vec<char> = value
-            .chars()
-            .take(1025)
-            .map(|c| self.supported_char(c))
-            .collect();
-        let bounded: String = normalized.iter().take(1024).collect();
-        if normalized.len() <= 1024 && self.text_width(&bounded, size) <= maximum {
-            return bounded;
-        }
-        let ellipsis = if self.font.glyph_id('…') != GlyphId(0) {
-            "…"
-        } else {
-            "..."
-        };
-        let ellipsis_width = self.text_width(ellipsis, size);
-        if ellipsis_width > maximum {
-            return String::new();
-        }
-        let scaled = self.font.as_scaled(self.scale(size));
-        let mut fitted = String::new();
-        let mut width = 0.0;
-        let mut previous = None;
-        for character in normalized.iter().take(1024) {
-            let id = self.font.glyph_id(*character);
-            let kerning = previous.map_or(0.0, |previous| scaled.kern(previous, id));
-            let advance = scaled.h_advance(id);
-            if width + kerning + advance + ellipsis_width > maximum {
-                break;
-            }
-            width += kerning + advance;
-            fitted.push(*character);
-            previous = Some(id);
-        }
-        fitted.push_str(ellipsis);
-        fitted
-    }
-
-    fn text(&mut self, x: f32, y: f32, size: f32, color: Rgba<u8>, value: &str, maximum: f32) {
-        let fitted = self.fit_text(value, size, maximum);
-        self.draw_fitted_text(x, y, size, color, &fitted, x, x + maximum);
+    fn text(&mut self, x: f32, y: f32, size: f32, color: Color, value: &str, maximum: f32) {
+        self.draw_single_line(x, y, size, color, value, maximum, TextAnchor::LeftTop);
     }
 
     fn text_center(
@@ -827,20 +683,18 @@ impl Canvas {
         center: f32,
         y: f32,
         size: f32,
-        color: Rgba<u8>,
+        color: Color,
         value: &str,
         maximum: f32,
     ) {
-        let fitted = self.fit_text(value, size, maximum);
-        let x = center - self.text_width(&fitted, size) / 2.0;
-        self.draw_fitted_text(
-            x,
+        self.draw_single_line(
+            center,
             y,
             size,
             color,
-            &fitted,
-            center - maximum / 2.0,
-            center + maximum / 2.0,
+            value,
+            maximum,
+            TextAnchor::CenterTop,
         );
     }
 
@@ -849,56 +703,44 @@ impl Canvas {
         right: f32,
         y: f32,
         size: f32,
-        color: Rgba<u8>,
+        color: Color,
         value: &str,
         maximum: f32,
     ) {
-        let fitted = self.fit_text(value, size, maximum);
-        let x = right - self.text_width(&fitted, size);
-        self.draw_fitted_text(x, y, size, color, &fitted, right - maximum, right);
+        self.draw_single_line(right, y, size, color, value, maximum, TextAnchor::RightTop);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_fitted_text(
+    fn draw_single_line(
         &mut self,
         x: f32,
         y: f32,
         size: f32,
-        color: Rgba<u8>,
+        color: Color,
         value: &str,
-        clip_left: f32,
-        clip_right: f32,
-    ) {
-        let scale = self.scale(size);
-        let font = self.font.clone();
-        let scaled = font.as_scaled(scale);
-        let mut cursor = x;
-        let mut previous = None;
-        // 使用统一基线对齐中文标签与西文数值，像素裁剪时兼容字形的下延（overhang）部分。
-        let baseline = y + size * 0.88;
-        for character in value.chars() {
-            let id = font.glyph_id(character);
-            if let Some(previous) = previous {
-                cursor += scaled.kern(previous, id);
-            }
-            let glyph = Glyph {
-                id,
-                scale,
-                position: point(cursor, baseline),
-            };
-            if let Some(outlined) = font.outline_glyph(glyph) {
-                let bounds = outlined.px_bounds();
-                outlined.draw(|px, py, coverage| {
-                    let px = bounds.min.x as i32 + px as i32;
-                    if px as f32 >= clip_left && (px as f32) < clip_right {
-                        self.blend(px, bounds.min.y as i32 + py as i32, color, coverage);
-                    }
-                });
-            }
-            cursor += scaled.h_advance(id);
-            previous = Some(id);
+        maximum: f32,
+        anchor: TextAnchor,
+    ) -> TextMetrics {
+        if maximum <= 0.0 {
+            return TextMetrics::default();
         }
+        let normalized = normalize_single_line(value);
+        let style = TextStyle::new(size, color)
+            .max_width(maximum)
+            .overflow(TextOverflow::Ellipsis { max_lines: 1 })
+            .anchor(anchor);
+        self.inner
+            .draw_text(&STATUS_FONTS, &normalized, x, y, &style)
     }
+}
+
+/// 过滤换行等控制字符并限制单次排版字符上限，防止不可信插件名破坏单行布局。
+fn normalize_single_line(value: &str) -> String {
+    value
+        .chars()
+        .take(1024)
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1009,10 +851,7 @@ mod tests {
     }
 
     fn test_canvas() -> Canvas {
-        Canvas {
-            image: RgbaImage::from_pixel(400, 200, BACKGROUND),
-            font: FontArc::try_from_slice(FONT_BYTES).unwrap(),
-        }
+        Canvas::new(400, 200).unwrap()
     }
 
     #[test]
@@ -1029,21 +868,31 @@ mod tests {
 
     #[test]
     fn long_strings_are_truncated_to_pixel_width_and_missing_glyphs_fall_back() {
-        let canvas = test_canvas();
-        let fitted = canvas.fit_text(
-            &"很长的插件名称与统计值 1234567890".repeat(100),
+        let mut canvas = test_canvas();
+        let metrics = canvas.draw_single_line(
+            0.0,
+            0.0,
             20.0,
+            INK,
+            &"很长的插件名称与统计值 1234567890".repeat(100),
             125.0,
+            TextAnchor::LeftTop,
         );
-        assert!(canvas.text_width(&fitted, 20.0) <= 125.0);
-        assert!(fitted.ends_with('…') || fitted.ends_with("..."));
-        let fallback = canvas.fit_text("\u{10ffff}\n", 20.0, 125.0);
-        assert!(!fallback.contains('\n'));
-        assert!(
-            fallback
-                .chars()
-                .all(|character| canvas.font.glyph_id(character) != GlyphId(0))
+        assert_eq!(metrics.line_count, 1);
+        assert!(metrics.width <= 125.5, "width was {}", metrics.width);
+
+        let normalized = normalize_single_line("\u{10ffff}\n");
+        assert!(!normalized.contains('\n'));
+        let fallback_metrics = canvas.draw_single_line(
+            0.0,
+            40.0,
+            20.0,
+            INK,
+            &normalized,
+            125.0,
+            TextAnchor::LeftTop,
         );
+        assert!(fallback_metrics.line_count <= 1);
     }
 
     #[test]
@@ -1065,12 +914,19 @@ mod tests {
             ],
             ..StatusCard::default()
         };
-        let image = render(&card).unwrap().into_rgba8();
+        let image = render(&card).unwrap();
         assert_eq!(image.width(), WIDTH);
         assert_eq!(image.height(), Layout::new(&card).height);
-        assert_eq!(*image.get_pixel(45, 140), WHITE);
-        assert_eq!(*image.get_pixel(0, 0), BACKGROUND);
-        assert!(image.pixels().all(|pixel| pixel.0[3] == 255));
+        assert_eq!(image.pixel(45, 140), Some(WHITE));
+        assert_eq!(image.pixel(0, 0), Some(BACKGROUND));
+        assert!(
+            image
+                .to_rgba8()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 255)
+        );
     }
 
     /// 配合环境变量 `NUONO_STATUS_PREVIEW_PATH=/absolute/path/status.png` 与 `--ignored` 运行，

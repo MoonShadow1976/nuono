@@ -8,9 +8,8 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use image::{DynamicImage, GenericImageView, ImageFormat, imageops::FilterType};
+use nuono_canvas::{DecodeLimits, FitMode, Image, ImageFormat, ResizeFilter, detect_format};
 use serde::{Deserialize, Serialize};
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 use tracing::{error, warn};
@@ -648,8 +647,8 @@ fn process_image(
     declared_format: DeclaredImageFormat,
     kind: AssetKind,
 ) -> Result<Vec<u8>, ApiError> {
-    let actual_format = image::guess_format(bytes)
-        .map_err(|_| ApiError::bad_request("无法识别或图片数据已损坏"))?;
+    let actual_format =
+        detect_format(bytes).ok_or_else(|| ApiError::bad_request("无法识别或图片数据已损坏"))?;
     if actual_format != declared_format.image_format() {
         return Err(ApiError::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -657,26 +656,29 @@ fn process_image(
         ));
     }
 
-    let (width, height) = image::ImageReader::with_format(Cursor::new(bytes), actual_format)
-        .into_dimensions()
+    let probe_limits = DecodeLimits::new()
+        .max_bytes(bytes.len().max(1))
+        .max_dimensions(u32::MAX, u32::MAX)
+        .max_pixels(u64::MAX);
+    let info = Image::inspect(bytes, probe_limits)
         .map_err(|_| ApiError::bad_request("无法读取图片尺寸或图片数据已损坏"))?;
-    validate_source_dimensions(width, height)?;
+    validate_source_dimensions(info.width, info.height)?;
 
-    let image = image::load_from_memory_with_format(bytes, actual_format)
+    let decode_limits = DecodeLimits::new()
+        .max_bytes(bytes.len().max(1))
+        .max_dimensions(MAX_SOURCE_SIDE, MAX_SOURCE_SIDE)
+        .max_pixels(MAX_SOURCE_PIXELS);
+    let image = Image::decode_as(bytes, actual_format, decode_limits)
         .map_err(|_| ApiError::bad_request("图片解码失败或图片数据已损坏"))?;
     let normalized = match kind {
-        AssetKind::Logo => resize_logo(image),
-        AssetKind::Avatar => crop_and_resize_avatar(image),
+        AssetKind::Logo => resize_logo(image)?,
+        AssetKind::Avatar => crop_and_resize_avatar(image)?,
     };
 
-    let mut output = Vec::new();
-    normalized
-        .write_to(&mut Cursor::new(&mut output), ImageFormat::Png)
-        .map_err(|error| {
-            error!(%error, "PNG 重编码失败");
-            ApiError::internal("图片重编码失败")
-        })?;
-    Ok(output)
+    normalized.encode_png().map_err(|error| {
+        error!(%error, "PNG 重编码失败");
+        ApiError::internal("图片重编码失败")
+    })
 }
 
 fn validate_source_dimensions(width: u32, height: u32) -> Result<(), ApiError> {
@@ -701,10 +703,10 @@ fn validate_source_dimensions(width: u32, height: u32) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn resize_logo(image: DynamicImage) -> DynamicImage {
-    let (width, height) = image.dimensions();
+fn resize_logo(image: Image) -> Result<Image, ApiError> {
+    let (width, height) = (image.width(), image.height());
     if width <= MAX_LOGO_SIDE && height <= MAX_LOGO_SIDE {
-        return image;
+        return Ok(image);
     }
 
     let (target_width, target_height) = if width >= height {
@@ -718,17 +720,20 @@ fn resize_logo(image: DynamicImage) -> DynamicImage {
             MAX_LOGO_SIDE,
         )
     };
-    image.resize_exact(target_width, target_height, FilterType::Lanczos3)
+    image
+        .resize_exact(target_width, target_height, ResizeFilter::Lanczos3)
+        .map_err(|_| ApiError::internal("Logo 缩放失败"))
 }
 
-fn crop_and_resize_avatar(image: DynamicImage) -> DynamicImage {
-    let (width, height) = image.dimensions();
-    let side = width.min(height);
-    let x = (width - side) / 2;
-    let y = (height - side) / 2;
+fn crop_and_resize_avatar(image: Image) -> Result<Image, ApiError> {
     image
-        .crop_imm(x, y, side, side)
-        .resize_exact(AVATAR_SIDE, AVATAR_SIDE, FilterType::Lanczos3)
+        .resize_fit(
+            AVATAR_SIDE,
+            AVATAR_SIDE,
+            FitMode::Cover,
+            ResizeFilter::Lanczos3,
+        )
+        .map_err(|_| ApiError::internal("头像缩放失败"))
 }
 
 async fn replace_asset(
@@ -884,14 +889,15 @@ async fn serve_asset(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{Rgba, RgbaImage};
+    use nuono_canvas::{Canvas, Color, Rect};
 
-    fn encode(image: DynamicImage, format: ImageFormat) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        image
-            .write_to(&mut Cursor::new(&mut bytes), format)
-            .unwrap();
-        bytes
+    fn encode(image: &Image, format: ImageFormat) -> Vec<u8> {
+        match format {
+            ImageFormat::Png => image.encode_png().unwrap(),
+            ImageFormat::Jpeg => image.encode_jpeg(90, Color::WHITE).unwrap(),
+            ImageFormat::WebP => image.encode_webp().unwrap(),
+            _ => unreachable!(),
+        }
     }
 
     #[test]
@@ -900,7 +906,10 @@ mod tests {
             process_image(b"not an image", DeclaredImageFormat::Png, AssetKind::Logo).unwrap_err();
         assert_eq!(bad.status, StatusCode::BAD_REQUEST);
 
-        let jpeg = encode(DynamicImage::new_rgb8(8, 8), ImageFormat::Jpeg);
+        let jpeg = encode(
+            &Canvas::new(8, 8, Color::BLACK).unwrap().into_image(),
+            ImageFormat::Jpeg,
+        );
         let spoofed = process_image(&jpeg, DeclaredImageFormat::Png, AssetKind::Logo).unwrap_err();
         assert_eq!(spoofed.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
@@ -916,35 +925,28 @@ mod tests {
 
     #[test]
     fn logo_resize_preserves_aspect_ratio_and_alpha() {
-        let input =
-            DynamicImage::ImageRgba8(RgbaImage::from_pixel(2048, 1024, Rgba([10, 20, 30, 77])));
-        let bytes = encode(input, ImageFormat::Png);
+        let input = Canvas::new(2048, 1024, Color::rgba(10, 20, 30, 77))
+            .unwrap()
+            .into_image();
+        let bytes = encode(&input, ImageFormat::Png);
         let output = process_image(&bytes, DeclaredImageFormat::Png, AssetKind::Logo).unwrap();
-        let decoded = image::load_from_memory_with_format(&output, ImageFormat::Png).unwrap();
+        let decoded = Image::decode_as(&output, ImageFormat::Png, DecodeLimits::default()).unwrap();
 
-        assert_eq!(decoded.dimensions(), (1024, 512));
-        assert_eq!(decoded.to_rgba8().get_pixel(512, 256).0[3], 77);
+        assert_eq!((decoded.width(), decoded.height()), (1024, 512));
+        assert_eq!(decoded.pixel(512, 256).unwrap().a, 77);
     }
 
     #[test]
     fn avatar_is_center_cropped_and_resized_to_512_square() {
-        let mut input = RgbaImage::from_pixel(6, 2, Rgba([255, 0, 0, 255]));
-        for y in 0..2 {
-            for x in 2..4 {
-                input.put_pixel(x, y, Rgba([0, 255, 0, 255]));
-            }
-            for x in 4..6 {
-                input.put_pixel(x, y, Rgba([0, 0, 255, 255]));
-            }
-        }
-        let bytes = encode(DynamicImage::ImageRgba8(input), ImageFormat::Png);
+        let mut canvas = Canvas::new(6, 2, Color::rgb(255, 0, 0)).unwrap();
+        canvas.fill_rect(Rect::new(2.0, 0.0, 2.0, 2.0), Color::rgb(0, 255, 0));
+        canvas.fill_rect(Rect::new(4.0, 0.0, 2.0, 2.0), Color::rgb(0, 0, 255));
+        let bytes = encode(&canvas.into_image(), ImageFormat::Png);
         let output = process_image(&bytes, DeclaredImageFormat::Png, AssetKind::Avatar).unwrap();
-        let decoded = image::load_from_memory_with_format(&output, ImageFormat::Png)
-            .unwrap()
-            .to_rgba8();
+        let decoded = Image::decode_as(&output, ImageFormat::Png, DecodeLimits::default()).unwrap();
 
-        assert_eq!(decoded.dimensions(), (512, 512));
-        assert_eq!(decoded.get_pixel(256, 256).0, [0, 255, 0, 255]);
+        assert_eq!((decoded.width(), decoded.height()), (512, 512));
+        assert_eq!(decoded.pixel(256, 256).unwrap(), Color::rgb(0, 255, 0));
     }
 
     #[test]

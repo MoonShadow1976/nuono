@@ -15,6 +15,7 @@ members = [
     "crates/nuono-tooling",
     "crates/nuono-plugin-macros",
     "crates/nuono-plugin",
+    "crates/nuono-canvas",
     "crates/nuono-host-ext",
     "crates/nuono-plugin-test",
 ]
@@ -120,7 +121,7 @@ metrics-exporter-prometheus = { version = "0.19", default-features = false }
 mimalloc = { version = "0.1", default-features = false }
 
 # 图像处理
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+nuono-canvas = { path = "crates/nuono-canvas", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 # 邮件（SMTP）
 lettre = { version = "0.11.23", default-features = false, features = [

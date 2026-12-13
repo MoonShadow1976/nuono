@@ -745,6 +745,7 @@ fn generate(root: &Path, selected: &[(String, PathBuf)]) -> Result<(String, Stri
 const SHARED_SOURCE_CRATES: &[&str] = &[
     "nuono-adapter",
     "nuono-plugin",
+    "nuono-canvas",
     "nuono-host-ext",
     "nuono-plugin-macros",
     "nuono-domain",
@@ -803,6 +804,7 @@ fn shared_dependency_sources(value: &toml::Value) -> std::collections::BTreeSet<
 const LOCAL_DEV_PATCH_CRATES: &[&str] = &[
     "nuono-adapter",
     "nuono-plugin",
+    "nuono-canvas",
     "nuono-plugin-test",
     "nuono-host-ext",
     "nuono-plugin-macros",

@@ -32,12 +32,19 @@ fn describe(model: &crate::db::AiModelRecord) -> Result<EmbeddingModel> {
         || model.capability != crate::db::ModelCapability::Embedding
         || model.model_id.trim().is_empty()
         || model.model_id.len() > 256
-        || !matches!(model.protocol.as_str(), "openai_compatible" | "responses")
+        || !matches!(
+            model.protocol.as_str(),
+            "openai_compatible" | "responses" | "gemini"
+        )
     {
         return Err(invalid());
     }
-    let endpoint =
-        nuono_ai_provider::embedding::endpoint(&model.base_url).map_err(|_| invalid())?;
+    let endpoint = nuono_ai_provider::embedding::endpoint_for_protocol(
+        &model.base_url,
+        &model.protocol,
+        &model.model_id,
+    )
+    .map_err(|_| invalid())?;
     Ok(EmbeddingModel {
         id: model.id,
         model: model.model_id.clone(),
@@ -72,9 +79,10 @@ impl EmbeddingPort for MemoryEmbeddings {
             .as_deref()
             .filter(|key| !key.trim().is_empty())
             .ok_or_else(invalid)?;
-        let vectors = nuono_ai_provider::embedding::embed_with_usage(
+        let vectors = nuono_ai_provider::embedding::embed_for_protocol_with_usage(
             self.http.as_ref().map_err(|_| invalid())?,
             &model.base_url,
+            &model.protocol,
             &model.model_id,
             key,
             &input,

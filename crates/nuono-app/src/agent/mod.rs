@@ -348,6 +348,124 @@ impl AgentContext {
             quota_group_id: None,
         })
     }
+
+    /// 将指向机器人的戳一戳通知构造成可由 Agent 执行的上下文（忽略自戳与非目标事件）。
+    pub fn from_poke_event(
+        bot_id: i64,
+        event: &serde_json::Value,
+        domain_event: Option<&nuono_domain::DomainEvent>,
+    ) -> Option<Self> {
+        use nuono_domain::{ConversationRef, NoticeKind};
+
+        const POKE_PROMPT: &str = "（对方轻轻戳了戳你，请用当前角色口吻自然简短地回应一下）";
+
+        if let Some(domain) = domain_event {
+            if domain.notice() != Some(&NoticeKind::Poke) {
+                return None;
+            }
+            let actor = domain.actor.clone()?;
+            let target = domain.target.as_ref()?;
+            let bot_account = domain.bot.account_id.value().as_str();
+            if target.value().as_str() != bot_account || actor.value().as_str() == bot_account {
+                return None;
+            }
+            let (message_type, group, channel) = match domain.conversation.as_ref() {
+                Some(ConversationRef::Group { group }) => {
+                    ("group", Some(group.value().to_string()), None)
+                }
+                Some(ConversationRef::Channel { channel, parent }) => (
+                    "channel",
+                    parent.as_ref().map(|p| p.value().to_string()),
+                    Some(channel.value().to_string()),
+                ),
+                _ => ("private", None, None),
+            };
+            return Some(Self {
+                account_chat: None,
+                persona: None,
+                native: Some(AgentNativeContext {
+                    bot: domain.bot.clone(),
+                    actor: actor.clone(),
+                    conversation: domain.conversation.clone(),
+                    mentioned: true,
+                }),
+                bot_id: bot_account.parse().unwrap_or(bot_id),
+                platform: domain.bot.platform().to_string(),
+                message_type: message_type.into(),
+                user_id: actor.value().as_str().parse().unwrap_or(0),
+                group_id: group.as_deref().and_then(|g| g.parse().ok()),
+                channel_id: channel,
+                message_id: None,
+                raw_message: POKE_PROMPT.into(),
+                content: POKE_PROMPT.into(),
+                images: Vec::new(),
+                reply_to_message_id: None,
+                reply_to_snapshot: None,
+                quota_account_id: None,
+                quota_group_id: None,
+            });
+        }
+
+        if event.get("post_type").and_then(|v| v.as_str()) != Some("notice")
+            || event.get("notice_type").and_then(|v| v.as_str()) != Some("notify")
+            || event.get("sub_type").and_then(|v| v.as_str()) != Some("poke")
+        {
+            return None;
+        }
+        let target_id = event
+            .get("target_id")
+            .and_then(value_to_string)
+            .and_then(|s| s.parse::<i64>().ok())?;
+        if bot_id == 0 || target_id != bot_id {
+            return None;
+        }
+        let user_id = event
+            .get("user_id")
+            .and_then(value_to_string)
+            .and_then(|s| s.parse::<i64>().ok())?;
+        if user_id == 0 || user_id == bot_id {
+            return None;
+        }
+        let group_id = event
+            .get("group_id")
+            .and_then(value_to_string)
+            .and_then(|s| s.parse::<i64>().ok());
+        let channel_id = event
+            .get("channel_id")
+            .and_then(value_to_string)
+            .or_else(|| event.get("chat_id").and_then(value_to_string));
+        let message_type = if channel_id.is_some() {
+            "channel"
+        } else if group_id.is_some() {
+            "group"
+        } else {
+            "private"
+        };
+
+        Some(Self {
+            account_chat: None,
+            persona: None,
+            native: None,
+            bot_id,
+            platform: event
+                .get("platform")
+                .and_then(|v| v.as_str())
+                .unwrap_or("onebot")
+                .to_string(),
+            message_type: message_type.into(),
+            user_id,
+            group_id,
+            channel_id,
+            message_id: None,
+            raw_message: format!("[CQ:at,qq={bot_id}] {POKE_PROMPT}"),
+            content: POKE_PROMPT.into(),
+            images: Vec::new(),
+            reply_to_message_id: None,
+            reply_to_snapshot: None,
+            quota_account_id: None,
+            quota_group_id: None,
+        })
+    }
     pub fn user_identity(&self) -> String {
         self.native
             .as_ref()

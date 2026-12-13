@@ -7,7 +7,10 @@ use axum::{
     extract::{DefaultBodyLimit, State},
     http::StatusCode,
 };
-use nuono_app::persona::{PersonaBinding, PersonaInput, PersonaRecord};
+use nuono_app::persona::{
+    PersonaBinding, PersonaCapabilityTier, PersonaInput, PersonaRecord, PersonaReplyLength,
+    PersonaScope,
+};
 use nuono_core::Capability;
 use serde::{Deserialize, Serialize};
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -36,6 +39,14 @@ async fn authorize_request(
 }
 
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+#[schema(as = api::personas::PersonaStickerResponse)]
+pub(super) struct PersonaStickerResponse {
+    id: String,
+    label: String,
+    url: String,
+}
+
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 #[schema(as = api::personas::PersonaResponse)]
 pub(super) struct PersonaResponse {
     id: String,
@@ -50,6 +61,12 @@ pub(super) struct PersonaResponse {
     language: String,
     tts_provider: Option<String>,
     voice_id: Option<String>,
+    scope: PersonaScope,
+    trigger_keywords: Vec<String>,
+    poke_enabled: bool,
+    capability_tier: PersonaCapabilityTier,
+    reply_length: PersonaReplyLength,
+    stickers: Vec<PersonaStickerResponse>,
     #[serde(with = "nuono_domain::scalar::i64_string")]
     #[schema(value_type = String)]
     revision: i64,
@@ -63,6 +80,18 @@ impl From<PersonaRecord> for PersonaResponse {
                 format!("/api/ai/personas/{}/assets/{kind}?v={filename}", record.id)
             })
         };
+        let stickers = record
+            .stickers
+            .into_iter()
+            .map(|sticker| PersonaStickerResponse {
+                url: format!(
+                    "/api/ai/personas/{}/stickers/{}?v={}",
+                    record.id, sticker.id, sticker.filename
+                ),
+                id: sticker.id,
+                label: sticker.label,
+            })
+            .collect();
         Self {
             avatar_url: url("avatar", &record.avatar_filename),
             portrait_url: url("portrait", &record.portrait_filename),
@@ -76,6 +105,12 @@ impl From<PersonaRecord> for PersonaResponse {
             language: record.language,
             tts_provider: record.tts_provider,
             voice_id: record.voice_id,
+            scope: record.scope,
+            trigger_keywords: record.trigger_keywords,
+            poke_enabled: record.poke_enabled,
+            capability_tier: record.capability_tier,
+            reply_length: record.reply_length,
+            stickers,
             revision: record.revision,
             updated_at: record.updated_at,
         }
@@ -100,6 +135,16 @@ struct PersonaWrite {
     tts_provider: Option<String>,
     #[serde(default)]
     voice_id: Option<String>,
+    #[serde(default)]
+    scope: PersonaScope,
+    #[serde(default)]
+    trigger_keywords: Vec<String>,
+    #[serde(default)]
+    poke_enabled: bool,
+    #[serde(default)]
+    capability_tier: PersonaCapabilityTier,
+    #[serde(default)]
+    reply_length: PersonaReplyLength,
     /// 更新必填；创建时忽略。素材单独提交，不接受客户端文件路径。
     #[serde(with = "nuono_domain::scalar::optional_i64_string")]
     #[schema(value_type = Option<String>)]
@@ -125,6 +170,11 @@ impl PersonaWrite {
             language: self.language,
             tts_provider: self.tts_provider,
             voice_id: self.voice_id,
+            scope: self.scope,
+            trigger_keywords: self.trigger_keywords,
+            poke_enabled: self.poke_enabled,
+            capability_tier: self.capability_tier,
+            reply_length: self.reply_length,
         }
     }
 }
@@ -189,6 +239,9 @@ async fn list_personas(
     caller: Option<Extension<CallerIdentity>>,
 ) -> Result<crate::api::ApiReply<Vec<PersonaResponse>>, HttpError> {
     authorize_request(&state, caller.as_ref().map(|caller| &caller.0)).await?;
+    if state.db.is_ai_module_installed().await? {
+        state.db.seed_default_ai_persona_once().await?;
+    }
     Ok(ApiResponse::ok(
         state
             .db

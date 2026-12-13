@@ -1,17 +1,22 @@
 //! AI 角色卡（Persona）目录与群组精确绑定持久化。
 //! 角色卡的文本配置与媒体资源变更均受乐观锁版本号（`revision`）保护；外键约束阻止删除仍绑定在群组上的角色卡。
 use super::Database;
-use crate::entity::{ai_persona_bindings, ai_personas};
+use crate::entity::{ai_persona_bindings, ai_personas, global_configs};
 use crate::error::{NuonoError, Result};
 use nuono_app::persona::{
-    PersonaAssetKind, PersonaBinding, PersonaBindingKey, PersonaInput, PersonaRecord,
-    validate_asset_filename, validate_persona_id,
+    DEFAULT_ASSISTANT_PERSONA_DESC, DEFAULT_ASSISTANT_PERSONA_ID, DEFAULT_ASSISTANT_PERSONA_NAME,
+    DEFAULT_ASSISTANT_PERSONA_PROMPT, MAX_PERSONA_STICKERS, PersonaAssetKind, PersonaBinding,
+    PersonaBindingKey, PersonaCapabilityTier, PersonaInput, PersonaRecord, PersonaReplyLength,
+    PersonaScope, PersonaSticker, normalize_trigger_keywords, validate_asset_filename,
+    validate_persona_id, validate_sticker_label,
 };
 use sea_orm::sea_query::{OnConflict, Query};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DbBackend, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set,
+    QuerySelect, Set, TryInsertResult,
 };
+
+const DEFAULT_PERSONA_SEEDED_KEY: &str = "ai.default_persona.seeded.v1";
 
 impl From<ai_personas::Model> for PersonaRecord {
     fn from(row: ai_personas::Model) -> Self {
@@ -28,6 +33,12 @@ impl From<ai_personas::Model> for PersonaRecord {
             language: row.language,
             tts_provider: row.tts_provider,
             voice_id: row.voice_id,
+            scope: PersonaScope::from_db(&row.scope),
+            trigger_keywords: serde_json::from_str(&row.trigger_keywords).unwrap_or_default(),
+            poke_enabled: row.poke_enabled,
+            capability_tier: PersonaCapabilityTier::from_db(&row.capability_tier),
+            reply_length: PersonaReplyLength::from_db(&row.reply_length),
+            stickers: serde_json::from_str(&row.stickers).unwrap_or_default(),
             revision: row.revision,
             updated_at: crate::clock::format_wire_ts(row.updated_at),
         }
@@ -111,10 +122,132 @@ impl Database {
             .map(Into::into))
     }
 
+    /// 当某角色启用并担任全局群聊或全局私聊兜底时，自动收窄其他已担任同一兜底范围的公共角色，避免多个全局角色冲突。
+    async fn demote_conflicting_scopes(
+        &self,
+        tx: &sea_orm::DatabaseTransaction,
+        self_id: &str,
+        new_scope: PersonaScope,
+        new_enabled: bool,
+    ) -> Result<()> {
+        if !new_enabled || new_scope == PersonaScope::AssignedGroups {
+            return Ok(());
+        }
+        let mut query = ai_personas::Entity::find()
+            .filter(ai_personas::Column::OwnerUserId.is_null())
+            .filter(ai_personas::Column::Id.ne(self_id))
+            .filter(ai_personas::Column::Scope.ne(PersonaScope::AssignedGroups.as_str()));
+        if self.backend() == DbBackend::Postgres {
+            query = query.lock_exclusive();
+        }
+        let now = crate::clock::store_time(crate::clock::db_now());
+        for other in query.all(tx).await? {
+            let mut adjusted = PersonaScope::from_db(&other.scope);
+            if new_scope.covers_groups() {
+                adjusted = adjusted.without_groups();
+            }
+            if new_scope.covers_private() {
+                adjusted = adjusted.without_private();
+            }
+            if adjusted.as_str() != other.scope {
+                let next_rev = revision_after(other.revision)?;
+                ai_personas::ActiveModel {
+                    id: Set(other.id),
+                    scope: Set(adjusted.as_str().to_owned()),
+                    revision: Set(next_rev),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+                .update(tx)
+                .await
+                .map_err(write_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 首次启用 AI 模块或首次加载角色库时，幂等创建一张开箱即用的「默认助手」全局角色卡。
+    /// 写入标记后即使管理员后续修改或删除该角色卡，也不会再次自动重建。
+    pub async fn seed_default_ai_persona_once(&self) -> Result<bool> {
+        self.ensure_ai_module().await?;
+        let tx = self.begin_write().await?;
+        let now = crate::clock::db_now();
+        let inserted = matches!(
+            global_configs::Entity::insert(global_configs::ActiveModel {
+                key: Set(DEFAULT_PERSONA_SEEDED_KEY.into()),
+                value: Set("1".into()),
+                updated_at: Set(crate::clock::store_time(now)),
+                created_at_ms: Set(now.timestamp_millis()),
+                ..Default::default()
+            })
+            .on_conflict_do_nothing()
+            .exec_without_returning(&tx)
+            .await?,
+            TryInsertResult::Inserted(rows) if rows > 0
+        );
+        if !inserted {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        let has_fallback = ai_personas::Entity::find()
+            .filter(ai_personas::Column::OwnerUserId.is_null())
+            .filter(ai_personas::Column::Scope.ne(PersonaScope::AssignedGroups.as_str()))
+            .count(&tx)
+            .await?
+            > 0;
+        let seeded = if has_fallback {
+            false
+        } else {
+            let exists_id = ai_personas::Entity::find_by_id(DEFAULT_ASSISTANT_PERSONA_ID)
+                .one(&tx)
+                .await?
+                .is_some();
+            if exists_id {
+                false
+            } else {
+                ai_personas::ActiveModel {
+                    id: Set(DEFAULT_ASSISTANT_PERSONA_ID.to_owned()),
+                    owner_user_id: Set(None),
+                    name: Set(DEFAULT_ASSISTANT_PERSONA_NAME.to_owned()),
+                    description: Set(DEFAULT_ASSISTANT_PERSONA_DESC.to_owned()),
+                    system_prompt: Set(DEFAULT_ASSISTANT_PERSONA_PROMPT.to_owned()),
+                    user_address: Set(String::new()),
+                    enabled: Set(true),
+                    avatar_filename: Set(None),
+                    portrait_filename: Set(None),
+                    reference_audio_filename: Set(None),
+                    reference_text: Set(String::new()),
+                    language: Set("zh".to_owned()),
+                    tts_provider: Set(None),
+                    voice_id: Set(None),
+                    scope: Set(PersonaScope::Global.as_str().to_owned()),
+                    trigger_keywords: Set("[]".to_owned()),
+                    poke_enabled: Set(false),
+                    capability_tier: Set(PersonaCapabilityTier::FollowGlobal.as_str().to_owned()),
+                    reply_length: Set(PersonaReplyLength::Balanced.as_str().to_owned()),
+                    stickers: Set("[]".to_owned()),
+                    revision: Set(1),
+                    updated_at: Set(crate::clock::store_time(now)),
+                }
+                .insert(&tx)
+                .await
+                .map_err(write_error)?;
+                true
+            }
+        };
+        tx.commit().await?;
+        Ok(seeded)
+    }
+
     pub async fn create_ai_persona(&self, id: &str, input: PersonaInput) -> Result<PersonaRecord> {
         validate_persona_id(id)?;
         input.validate()?;
+        let keywords_json =
+            serde_json::to_string(&normalize_trigger_keywords(&input.trigger_keywords)?)?;
         self.ensure_ai_module().await?;
+        let tx = self.begin_write().await?;
+        self.demote_conflicting_scopes(&tx, id, input.scope, input.enabled)
+            .await?;
         let row = ai_personas::ActiveModel {
             id: Set(id.to_owned()),
             owner_user_id: Set(None),
@@ -130,12 +263,19 @@ impl Database {
             language: Set(input.language),
             tts_provider: Set(input.tts_provider),
             voice_id: Set(input.voice_id),
+            scope: Set(input.scope.as_str().to_owned()),
+            trigger_keywords: Set(keywords_json),
+            poke_enabled: Set(input.poke_enabled),
+            capability_tier: Set(input.capability_tier.as_str().to_owned()),
+            reply_length: Set(input.reply_length.as_str().to_owned()),
+            stickers: Set("[]".to_owned()),
             revision: Set(1),
             updated_at: Set(crate::clock::store_time(crate::clock::db_now())),
         }
-        .insert(self.orm())
+        .insert(&tx)
         .await
         .map_err(write_error)?;
+        tx.commit().await?;
         Ok(row.into())
     }
 
@@ -147,6 +287,8 @@ impl Database {
     ) -> Result<PersonaRecord> {
         validate_persona_id(id)?;
         input.validate()?;
+        let keywords_json =
+            serde_json::to_string(&normalize_trigger_keywords(&input.trigger_keywords)?)?;
         self.ensure_ai_module().await?;
         let revision = revision_after(expected_revision)?;
         let tx = self.begin_write().await?;
@@ -154,6 +296,8 @@ impl Database {
         if current.revision != expected_revision {
             return Err(NuonoError::Conflict("角色已被修改，请刷新后重试".into()));
         }
+        self.demote_conflicting_scopes(&tx, id, input.scope, input.enabled)
+            .await?;
         let row = ai_personas::ActiveModel {
             id: Set(id.to_owned()),
             name: Set(input.name),
@@ -164,6 +308,11 @@ impl Database {
             language: Set(input.language),
             tts_provider: Set(input.tts_provider),
             voice_id: Set(input.voice_id),
+            scope: Set(input.scope.as_str().to_owned()),
+            trigger_keywords: Set(keywords_json),
+            poke_enabled: Set(input.poke_enabled),
+            capability_tier: Set(input.capability_tier.as_str().to_owned()),
+            reply_length: Set(input.reply_length.as_str().to_owned()),
             revision: Set(revision),
             updated_at: Set(crate::clock::store_time(crate::clock::db_now())),
             ..Default::default()
@@ -230,8 +379,88 @@ impl Database {
             PersonaAssetKind::Avatar => model.avatar_filename = Set(filename),
             PersonaAssetKind::Portrait => model.portrait_filename = Set(filename),
             PersonaAssetKind::ReferenceAudio => model.reference_audio_filename = Set(filename),
+            PersonaAssetKind::Sticker => {
+                return Err(NuonoError::Validation(
+                    "表情包请使用专属上传与删除接口管理".into(),
+                ));
+            }
         }
         let row = model.update(&tx).await.map_err(write_error)?;
+        tx.commit().await?;
+        Ok(row.into())
+    }
+
+    pub async fn add_persona_sticker(
+        &self,
+        id: &str,
+        mut sticker: PersonaSticker,
+        expected_revision: i64,
+    ) -> Result<PersonaRecord> {
+        validate_persona_id(id)?;
+        validate_persona_id(&sticker.id)?;
+        sticker.label = validate_sticker_label(&sticker.label)?;
+        validate_asset_filename(PersonaAssetKind::Sticker, &sticker.filename)?;
+        let revision = revision_after(expected_revision)?;
+        self.ensure_ai_module().await?;
+        let tx = self.begin_write().await?;
+        let current = self.locked_persona(id, &tx).await?;
+        if current.revision != expected_revision {
+            return Err(NuonoError::Conflict("角色已被修改，请刷新后重试".into()));
+        }
+        let mut stickers: Vec<PersonaSticker> =
+            serde_json::from_str(&current.stickers).unwrap_or_default();
+        if stickers.len() >= MAX_PERSONA_STICKERS {
+            return Err(NuonoError::Validation(format!(
+                "每个角色最多上传 {MAX_PERSONA_STICKERS} 张表情包"
+            )));
+        }
+        stickers.push(sticker);
+        let row = ai_personas::ActiveModel {
+            id: Set(id.to_owned()),
+            stickers: Set(serde_json::to_string(&stickers)?),
+            revision: Set(revision),
+            updated_at: Set(crate::clock::store_time(crate::clock::db_now())),
+            ..Default::default()
+        }
+        .update(&tx)
+        .await
+        .map_err(write_error)?;
+        tx.commit().await?;
+        Ok(row.into())
+    }
+
+    pub async fn remove_persona_sticker(
+        &self,
+        id: &str,
+        sticker_id: &str,
+        expected_revision: i64,
+    ) -> Result<PersonaRecord> {
+        validate_persona_id(id)?;
+        validate_persona_id(sticker_id)?;
+        let revision = revision_after(expected_revision)?;
+        self.ensure_ai_module().await?;
+        let tx = self.begin_write().await?;
+        let current = self.locked_persona(id, &tx).await?;
+        if current.revision != expected_revision {
+            return Err(NuonoError::Conflict("角色已被修改，请刷新后重试".into()));
+        }
+        let mut stickers: Vec<PersonaSticker> =
+            serde_json::from_str(&current.stickers).unwrap_or_default();
+        let before = stickers.len();
+        stickers.retain(|item| item.id != sticker_id);
+        if stickers.len() == before {
+            return Err(NuonoError::NotFound("表情包不存在".into()));
+        }
+        let row = ai_personas::ActiveModel {
+            id: Set(id.to_owned()),
+            stickers: Set(serde_json::to_string(&stickers)?),
+            revision: Set(revision),
+            updated_at: Set(crate::clock::store_time(crate::clock::db_now())),
+            ..Default::default()
+        }
+        .update(&tx)
+        .await
+        .map_err(write_error)?;
         tx.commit().await?;
         Ok(row.into())
     }
@@ -357,5 +586,33 @@ impl Database {
             .one(self.orm())
             .await?
             .map(Into::into))
+    }
+
+    /// 按会话类型（群聊/频道 或 私聊）解析全局兜底角色卡；专用范围优先于 `global`。
+    pub async fn resolve_default_ai_persona(
+        &self,
+        is_group: bool,
+    ) -> Result<Option<PersonaRecord>> {
+        if !self.is_ai_module_installed().await? {
+            return Ok(None);
+        }
+        let dedicated = if is_group {
+            PersonaScope::AllGroups.as_str()
+        } else {
+            PersonaScope::AllPrivate.as_str()
+        };
+        let rows = ai_personas::Entity::find()
+            .filter(ai_personas::Column::OwnerUserId.is_null())
+            .filter(ai_personas::Column::Enabled.eq(true))
+            .filter(ai_personas::Column::Scope.is_in([dedicated, PersonaScope::Global.as_str()]))
+            .order_by_asc(ai_personas::Column::Id)
+            .all(self.orm())
+            .await?;
+        let chosen = rows
+            .iter()
+            .find(|row| row.scope == dedicated)
+            .or_else(|| rows.first())
+            .cloned();
+        Ok(chosen.map(Into::into))
     }
 }

@@ -245,13 +245,13 @@ impl SandboxSink {
             return Err(validation("测试媒体为空或超过大小上限"));
         }
         let (content_type, fallback) = match kind {
-            "image" => match image::guess_format(&bytes)
-                .map_err(|_| validation("测试图片格式无效"))?
+            "image" => match nuono_canvas::detect_format(&bytes)
+                .ok_or_else(|| validation("测试图片格式无效"))?
             {
-                image::ImageFormat::Png => ("image/png", "image.png"),
-                image::ImageFormat::Jpeg => ("image/jpeg", "image.jpg"),
-                image::ImageFormat::Gif => ("image/gif", "image.gif"),
-                image::ImageFormat::WebP => ("image/webp", "image.webp"),
+                nuono_canvas::ImageFormat::Png => ("image/png", "image.png"),
+                nuono_canvas::ImageFormat::Jpeg => ("image/jpeg", "image.jpg"),
+                nuono_canvas::ImageFormat::Gif => ("image/gif", "image.gif"),
+                nuono_canvas::ImageFormat::WebP => ("image/webp", "image.webp"),
                 _ => return Err(validation("测试图片只支持 PNG、JPEG、GIF 或 WebP")),
             },
             "record" if bytes.starts_with(b"OggS") => ("audio/ogg", "audio.ogg"),

@@ -3,7 +3,6 @@ use super::*;
 use axum::body::Bytes;
 use sea_orm::{ConnectionTrait, Statement};
 use std::{
-    io::Cursor,
     path::Path,
     sync::atomic::{AtomicUsize, Ordering},
     task::Poll,
@@ -11,9 +10,9 @@ use std::{
 };
 
 fn png_body() -> Body {
-    let mut png = Vec::new();
-    image::DynamicImage::new_rgba8(8, 8)
-        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+    let png = nuono_canvas::Canvas::transparent(8, 8)
+        .unwrap()
+        .encode_png()
         .unwrap();
     let mut body = b"--upload-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"image.png\"\r\nContent-Type: image/png\r\n\r\n".to_vec();
     body.extend_from_slice(&png);

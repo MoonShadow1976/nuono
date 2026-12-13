@@ -160,6 +160,7 @@ pub(crate) async fn async_main(cli: Cli) -> anyhow::Result<i32> {
     let mut cfg = cfg_arc.get().await;
     if cfg.ai.enabled || cfg.ai.assistant.enabled {
         db.ensure_ai_module().await?;
+        db.seed_default_ai_persona_once().await?;
     }
     // 短验证码必须由服务端持有的 pepper 验证。首次开启注册时自动生成并持久化，后续由
     // runtime_secrets 作为可信来源；环境变量若显式提供则继续拥有最高优先级。

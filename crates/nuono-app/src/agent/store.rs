@@ -219,10 +219,17 @@ pub struct ProviderHealthRecord {
 }
 #[async_trait::async_trait]
 pub trait AgentStore: Send + Sync + std::fmt::Debug {
-    /// 解析当前上下文绑定的角色卡（未实现角色卡的简化存储默认返回 `None`，退回全局系统提示词）。
+    /// 解析当前上下文精确绑定的群组角色卡（未实现角色卡的简化存储默认返回 `None`）。
     async fn resolve_ai_persona(
         &self,
         _key: &crate::persona::PersonaBindingKey,
+    ) -> Result<Option<crate::persona::PersonaRecord>> {
+        Ok(None)
+    }
+    /// 按会话类型解析全局兜底角色卡（群聊匹配 `all_groups` / `global`，私聊匹配 `all_private` / `global`）。
+    async fn resolve_default_ai_persona(
+        &self,
+        _is_group: bool,
     ) -> Result<Option<crate::persona::PersonaRecord>> {
         Ok(None)
     }

@@ -230,6 +230,9 @@ pub struct ChatResponse {
     pub id: String,
     pub model: String,
     pub content: String,
+    /// 模型返回的思考过程（思维链），仅用于后台轨迹记录，绝不拼入对外回复正文。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
     pub usage: UsageInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
@@ -285,6 +288,9 @@ pub struct ChatStreamChunk {
     pub id: String,
     pub model: String,
     pub delta_content: String,
+    /// 流式思考过程增量（如 reasoning_content / thinking_delta / thought），不拼入回复正文。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub delta_reasoning: String,
     pub finish_reason: Option<String>,
     #[serde(default)]
     pub tool_call_deltas: Vec<ChatStreamToolCallDelta>,

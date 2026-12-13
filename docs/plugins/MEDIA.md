@@ -1,6 +1,6 @@
 # 图片、绘图任务与素材
 
-插件负责卡片内容和排版，Nuono 负责消息发送、计算配额和素材存取。`image`、`imageproc`、`ab_glyph` 等库照常写在插件自己的 `Cargo.toml` 中，SDK 不绑定某个绘图库，也不要求新增独立 crate。
+插件负责卡片内容和排版，Nuono 负责消息发送、计算配额和素材存取。推荐直接使用独立纯 Rust 绘图库 `nuono-canvas` 完成画布合成、SIMD 缩放与多语言文字/彩色 Emoji 排版；SDK 不绑定某个绘图库，插件也可照常在自己的 `Cargo.toml` 中选用其他库。
 
 ## 发图片
 
@@ -142,19 +142,19 @@ bot.send_image(png).await?;
 
 ### 跟随系统图片输出设置
 
-插件自行编码的图片需要使用公共编码入口，才能跟随 Dashboard「系统 → 站点设置 → 常规设置 → 图片输出」。在 `nuono-plugin` 依赖上启用 `features = ["image"]`（同时重导出 `nuono_plugin::image`）；不启用时 SDK 不引入 `image`，策略读取接口仍可用。
+插件自行编码的图片需要使用公共编码入口，才能跟随 Dashboard「系统 → 站点设置 → 常规设置 → 图片输出」。在 `nuono-plugin` 依赖上启用 `features = ["image"]`（同时重导出 `nuono_plugin::nuono_canvas`）；不启用时 SDK 不引入图形编解码依赖，策略读取接口仍可用。
 
 ```rust
 let output = ctx.image_output_settings().await?;
 let bytes = ctx.render("daily-card", move || {
-    // 插件自己的绘图函数，返回 image::DynamicImage，尚未编码。
-    let pixels = draw_daily_pixels(&daily)?;
-    nuono_plugin::image_output::encode(&pixels, &output)
+    // 插件自己的绘图函数，返回 nuono_canvas::Image，尚未编码。
+    let image = draw_daily_image(&daily)?;
+    nuono_plugin::image_output::encode(&image, &output)
 }).await?;
 bot.send_image(bytes).await?;
 ```
 
-`ctx.tasks().image_output_settings()` 也读取最新有效策略。一次请求只取一份快照，多页和成品缓存共用它；缓存键应包含 `output.cache_tag()`，避免改质量后复用旧图。默认 PNG 使用 Fast/Paeth 无损编码并保留透明度；选择 JPEG 时透传 1–100 的质量参数，透明区域合成白底，不改尺寸。PNG 的缓存标记忽略待用 JPEG 质量，当前为 `image-output-v2-png`；JPEG 保持 v1。JPEG 直接借用 RGB8 像素，其他类型按需合成白底，不创建整张 RGB 临时图。
+`ctx.tasks().image_output_settings()` 也读取最新有效策略。一次请求只取一份快照，多页和成品缓存共用它；缓存键应包含 `output.cache_tag()`，避免改质量后复用旧图。默认 PNG 使用 Fast/Paeth 无损编码并保留透明度；选择 JPEG 时透传 1–100 的质量参数，预乘像素直接合成白底，不改尺寸。PNG 的缓存标记忽略待用 JPEG 质量，当前为 `image-output-v2-png`；JPEG 保持 v1。
 
 只在最终生成卡片的编码处调用，直接传像素，不要先编码 PNG 再解码压成 JPEG。SDK 不拦截任意插件的第三方编码器，也不会在媒体上传层统一重编码。原图文件、固定格式素材、头像缓存、独立登录二维码、OCR 或 AI 视觉预算沿用各自契约；合成进卡片的头像和原链接二维码随整图编码。
 
@@ -207,7 +207,7 @@ let assets = PluginAssets::with_limits(
 
 需要绘制卡片的插件通常在加载时用 `ctx.assets()` 安装和读取背景、图标、字体，再用 `ctx.render` 解码并准备共享渲染资源，让查询、定时通知和订阅推送共用同一个 renderer。
 
-卡片可使用 `image + imageproc + ab_glyph` 等库自行绘制；发送统一使用 `bot.send_image` 或图文消息段，业务数据、评分和卡片布局留在插件自身模块中。
+卡片推荐直接使用 `nuono-canvas`，通过 `canvas.into_image()` 直接传入 `nuono_plugin::image_output::encode`；发送统一使用 `bot.send_image` 或图文消息段，业务数据、评分和卡片布局留在插件自身模块中。
 
 ## 读取非图片附件
 

@@ -364,10 +364,10 @@ pub(super) async fn apply_provider_change(
     }
     if !matches!(
         row.protocol.as_ref().as_str(),
-        "openai_compatible" | "responses"
+        "openai_compatible" | "responses" | "anthropic" | "gemini"
     ) {
         return Err(NuonoError::Validation(
-            "请选择 Chat Completions 或 Responses 协议".into(),
+            "请选择 OpenAI Chat Completions、Anthropic Messages、Google Gemini 原生或 OpenAI Responses 协议".into(),
         ));
     }
     row.updated_at = Set(crate::clock::store_time(Some(crate::clock::db_now())));

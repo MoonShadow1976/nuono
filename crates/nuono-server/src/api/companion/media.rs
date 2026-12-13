@@ -56,6 +56,7 @@ async fn get_asset(
         PersonaAssetKind::Avatar => owned.avatar_filename,
         PersonaAssetKind::Portrait => owned.portrait_filename,
         PersonaAssetKind::ReferenceAudio => owned.reference_audio_filename,
+        PersonaAssetKind::Sticker => None,
     }
     .ok_or_else(|| HttpError(StatusCode::NOT_FOUND, "角色卡尚未上传此素材".into()))?;
     if query.v.as_ref().is_some_and(|version| version != &filename) {

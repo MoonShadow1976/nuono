@@ -102,6 +102,12 @@ fn legacy_character_history_is_isolated_by_bot_and_channel() {
         language: "zh".into(),
         tts_provider: None,
         voice_id: None,
+        scope: nuono_app::persona::PersonaScope::AssignedGroups,
+        trigger_keywords: Vec::new(),
+        poke_enabled: false,
+        capability_tier: nuono_app::persona::PersonaCapabilityTier::FollowGlobal,
+        reply_length: nuono_app::persona::PersonaReplyLength::Balanced,
+        stickers: Vec::new(),
         revision: 1,
         updated_at: String::new(),
     });
@@ -119,4 +125,142 @@ fn legacy_character_history_is_isolated_by_bot_and_channel() {
     let restored: nuono_app::agent::AgentContext =
         serde_json::from_str(&serde_json::to_string(&first).unwrap()).unwrap();
     assert_eq!(first.session_id(), restored.session_id());
+}
+
+#[test]
+fn persona_keywords_validation_matching_and_reply_length_guidance() {
+    use nuono_app::persona::{
+        MAX_TRIGGER_KEYWORDS, PersonaCapabilityTier, PersonaReplyLength, normalize_trigger_keywords,
+    };
+
+    let normalized = normalize_trigger_keywords(&[
+        " 小菲比 ".into(),
+        "".into(),
+        "Phoebe".into(),
+        "phoebe".into(),
+        "菲比".into(),
+    ])
+    .unwrap();
+    assert_eq!(normalized, vec!["小菲比", "Phoebe", "菲比"]);
+
+    // 超过数量上限或包含空字符应拒绝。
+    let too_many: Vec<String> = (0..=MAX_TRIGGER_KEYWORDS)
+        .map(|i| format!("kw{i}"))
+        .collect();
+    assert!(normalize_trigger_keywords(&too_many).is_err());
+    assert!(normalize_trigger_keywords(&["bad\0word".into()]).is_err());
+    assert!(normalize_trigger_keywords(&["x".repeat(65)]).is_err());
+
+    let record = PersonaRecord {
+        id: "11111111-1111-4111-8111-111111111111".into(),
+        name: "小菲比".into(),
+        description: String::new(),
+        system_prompt: String::new(),
+        enabled: true,
+        avatar_filename: None,
+        portrait_filename: None,
+        reference_audio_filename: None,
+        reference_text: String::new(),
+        language: "zh".into(),
+        tts_provider: None,
+        voice_id: None,
+        scope: nuono_app::persona::PersonaScope::AssignedGroups,
+        trigger_keywords: normalized,
+        poke_enabled: true,
+        capability_tier: PersonaCapabilityTier::ChatOnly,
+        reply_length: PersonaReplyLength::Brief,
+        stickers: Vec::new(),
+        revision: 1,
+        updated_at: String::new(),
+    };
+    assert!(record.matches_trigger_keyword("小菲比 晚饭吃什么"));
+    assert!(record.matches_trigger_keyword("hello PHOEBE!"));
+    assert!(!record.matches_trigger_keyword("今天天气不错"));
+    assert!(!record.matches_trigger_keyword("   "));
+
+    assert!(PersonaReplyLength::Balanced.prompt_guidance().is_none());
+    assert!(PersonaReplyLength::Brief.prompt_guidance().is_some());
+    assert!(PersonaReplyLength::Detailed.prompt_guidance().is_some());
+}
+
+#[test]
+fn poke_event_only_targets_bot_and_ignores_self_or_others() {
+    use nuono_app::agent::AgentContext;
+
+    let group_poke = serde_json::json!({
+        "post_type": "notice",
+        "notice_type": "notify",
+        "sub_type": "poke",
+        "group_id": 300,
+        "user_id": 20001,
+        "target_id": 10000
+    });
+    let ctx = AgentContext::from_poke_event(10000, &group_poke, None).unwrap();
+    assert_eq!(ctx.message_type, "group");
+    assert_eq!(ctx.group_id, Some(300));
+    assert_eq!(ctx.user_id, 20001);
+    assert!(ctx.content.contains("戳了戳"));
+
+    // 戳其他人时忽略。
+    let other_poke = serde_json::json!({
+        "post_type": "notice",
+        "notice_type": "notify",
+        "sub_type": "poke",
+        "group_id": 300,
+        "user_id": 20001,
+        "target_id": 20002
+    });
+    assert!(AgentContext::from_poke_event(10000, &other_poke, None).is_none());
+
+    // 机器人自戳时忽略，防止回环。
+    let self_poke = serde_json::json!({
+        "post_type": "notice",
+        "notice_type": "notify",
+        "sub_type": "poke",
+        "group_id": 300,
+        "user_id": 10000,
+        "target_id": 10000
+    });
+    assert!(AgentContext::from_poke_event(10000, &self_poke, None).is_none());
+}
+
+#[test]
+fn persona_sticker_label_validation_and_tag_extraction() {
+    use nuono_app::persona::{PersonaSticker, extract_persona_sticker, validate_sticker_label};
+
+    assert_eq!(validate_sticker_label(" 开心 ").unwrap(), "开心");
+    assert!(validate_sticker_label("   ").is_err());
+    assert!(validate_sticker_label("坏[标签]").is_err());
+    assert!(validate_sticker_label(&"乐".repeat(25)).is_err());
+
+    let stickers = vec![
+        PersonaSticker {
+            id: "11111111-1111-4111-8111-111111111111".into(),
+            label: "开心".into(),
+            filename: "11111111-1111-4111-8111-111111111111.png".into(),
+        },
+        PersonaSticker {
+            id: "22222222-2222-4222-8222-222222222222".into(),
+            label: "委屈".into(),
+            filename: "22222222-2222-4222-8222-222222222222.gif".into(),
+        },
+    ];
+
+    let (clean, chosen) = extract_persona_sticker("太棒啦！[sticker:开心]", &stickers);
+    assert_eq!(clean, "太棒啦！");
+    assert_eq!(chosen.unwrap().label, "开心");
+
+    // 兼容全角括号与全角冒号。
+    let (clean2, chosen2) = extract_persona_sticker("好吧【sticker：委屈】", &stickers);
+    assert_eq!(clean2, "好吧");
+    assert_eq!(
+        chosen2.unwrap().filename,
+        "22222222-2222-4222-8222-222222222222.gif"
+    );
+
+    // 未知标签必须从回复正文中彻底清除，不泄漏原始标记，且不发送表情包。
+    let (clean3, chosen3) =
+        extract_persona_sticker("你好呀 [sticker:不存在] [普通括号保留]", &stickers);
+    assert_eq!(clean3, "你好呀  [普通括号保留]");
+    assert!(chosen3.is_none());
 }

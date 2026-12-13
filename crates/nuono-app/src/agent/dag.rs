@@ -189,6 +189,7 @@ impl AgentRuntime {
                             run_id: row.id,
                             context: state.context,
                             content: state.reply.unwrap_or_default(),
+                            sticker: None,
                         });
                     }
                     tracing::warn!(%error, run_id = %row.id, "子任务执行中断，等待统一收尾");

@@ -33,7 +33,40 @@ pub struct AgentRunResponse {
     pub approval_id: Option<i64>,
     pub reply: Option<String>,
     pub budget: AgentRunBudgetResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<AgentRunDiagnosticsResponse>,
+    #[serde(default)]
+    pub trace: Vec<AgentRunTraceStepResponse>,
     pub children: Vec<AgentChildResponse>,
+}
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = api::ai::AgentRunDiagnosticsResponse)]
+pub struct AgentRunDiagnosticsResponse {
+    pub model: String,
+    pub autonomy: String,
+    pub available_tools: Vec<String>,
+}
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = api::ai::AgentRunTraceStepResponse)]
+pub struct AgentRunTraceStepResponse {
+    pub round: u32,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
 }
 #[derive(Serialize, utoipa::ToSchema)]
 #[schema(as = api::ai::AgentRunBudgetResponse)]
@@ -122,6 +155,8 @@ impl From<nuono_app::agent::run::AgentRunView> for AgentRunResponse {
             run.reply = None;
             run.node_id = None;
             run.depends_on.clear();
+            run.diagnostics = None;
+            run.trace.clear();
             for child in &mut run.children {
                 child.title = "个人助手子任务".into();
                 child.reply = None;
@@ -151,6 +186,27 @@ impl From<nuono_app::agent::run::AgentRunView> for AgentRunResponse {
                 max_tokens: run.limits.max_tokens,
                 timeout_ms: run.limits.timeout.as_millis().min(u64::MAX as u128) as u64,
             },
+            diagnostics: run.diagnostics.map(|diag| AgentRunDiagnosticsResponse {
+                model: diag.model,
+                autonomy: diag.autonomy,
+                available_tools: diag.available_tools,
+            }),
+            trace: run
+                .trace
+                .into_iter()
+                .map(|step| AgentRunTraceStepResponse {
+                    round: step.round,
+                    kind: step.kind,
+                    model: step.model,
+                    tool_name: step.tool_name,
+                    status: step.status,
+                    input: step.input,
+                    output: step.output,
+                    reasoning: step.reasoning,
+                    elapsed_ms: step.elapsed_ms,
+                    tokens: step.tokens,
+                })
+                .collect(),
             children: run
                 .children
                 .into_iter()

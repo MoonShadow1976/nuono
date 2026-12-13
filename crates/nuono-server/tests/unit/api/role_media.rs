@@ -2,7 +2,7 @@ use axum::{body::Body, http::header};
 
 use super::*;
 use axum::extract::FromRequest;
-use image::GenericImageView;
+use nuono_canvas::{Canvas, Image};
 
 async fn multipart(fields: &[(&str, &[u8], Option<&str>)]) -> Multipart {
     let mut body = Vec::new();
@@ -105,20 +105,12 @@ fn reference_audio_rejects_mime_spoofing_and_truncated_containers() {
 
 #[test]
 fn portrait_keeps_aspect_and_avatar_crops_without_trusting_extension() {
-    let image = image::DynamicImage::new_rgba8(800, 400);
-    let mut bytes = Vec::new();
-    image
-        .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
-        .unwrap();
+    let bytes = Canvas::transparent(800, 400).unwrap().encode_png().unwrap();
     let avatar = normalize_image(&bytes, "image/png", PersonaAssetKind::Avatar).unwrap();
-    assert_eq!(
-        image::load_from_memory(&avatar).unwrap().dimensions(),
-        (512, 512)
-    );
+    let avatar_img = Image::decode(&avatar).unwrap();
+    assert_eq!((avatar_img.width(), avatar_img.height()), (512, 512));
     let portrait = normalize_image(&bytes, "image/png", PersonaAssetKind::Portrait).unwrap();
-    assert_eq!(
-        image::load_from_memory(&portrait).unwrap().dimensions(),
-        (800, 400)
-    );
+    let portrait_img = Image::decode(&portrait).unwrap();
+    assert_eq!((portrait_img.width(), portrait_img.height()), (800, 400));
     assert!(normalize_image(&bytes, "image/jpeg", PersonaAssetKind::Avatar).is_err());
 }

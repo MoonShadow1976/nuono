@@ -62,6 +62,7 @@ pub struct AgentRuntime {
     pub(super) runs: super::run::ActiveRuns,
     pub(super) lifecycle: Arc<super::lifecycle::AgentLifecycle>,
     pub(super) limits: super::run::RunLimits,
+    pub(super) limits_override: bool,
     pub(super) child_limits: super::children::SubAgentLimits,
     pub(super) child_slots: Arc<tokio::sync::Semaphore>,
     pub(super) resources: Arc<super::resources::AgentResources>,
@@ -121,6 +122,7 @@ impl AgentRuntime {
             runs: Default::default(),
             lifecycle: Default::default(),
             limits: Default::default(),
+            limits_override: false,
             child_limits: Default::default(),
             child_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             resources: Arc::new(super::resources::AgentResources::new(limits)?),
@@ -539,6 +541,7 @@ impl AgentRuntime {
             id: String::new(),
             model: String::new(),
             content: String::new(),
+            reasoning: None,
             usage: UsageInfo {
                 prompt_tokens,
                 completion_tokens: 0,
@@ -601,6 +604,18 @@ impl AgentRuntime {
                     return Err(AiError::Other("模型文本流被中止或返回了工具调用".into()));
                 }
                 response.finish_reason = Some(reason);
+            }
+            if !chunk.delta_reasoning.is_empty() {
+                let reasoning = response.reasoning.get_or_insert_with(String::new);
+                let remaining = MAX_OUTPUT_BYTES.saturating_sub(reasoning.len());
+                if remaining > 0 {
+                    let take = chunk.delta_reasoning.len().min(remaining);
+                    let mut end = take;
+                    while end > 0 && !chunk.delta_reasoning.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    reasoning.push_str(&chunk.delta_reasoning[..end]);
+                }
             }
             if !chunk.delta_content.is_empty() {
                 response.content.push_str(&chunk.delta_content);

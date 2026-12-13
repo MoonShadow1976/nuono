@@ -29,6 +29,9 @@ pub(crate) fn supports_native(ctx: &AgentContext) -> bool {
 #[async_trait::async_trait]
 trait ReplyOutput: Sync {
     async fn text(&self, text: String) -> bool;
+    async fn image(&self, _bytes: &[u8]) -> bool {
+        true
+    }
     async fn control(&self, params: Value) -> Result<Value>;
     fn native_request(&self) -> Option<Value>;
 }
@@ -37,6 +40,9 @@ trait ReplyOutput: Sync {
 impl ReplyOutput for RuntimeEventContext<'_> {
     async fn text(&self, text: String) -> bool {
         self.send_reply_text(text, "AgentRuntime").await
+    }
+    async fn image(&self, bytes: &[u8]) -> bool {
+        self.send_reply_image(bytes, "AgentRuntime").await
     }
     async fn control(&self, params: Value) -> Result<Value> {
         if let (Some(transport), Some(event)) = (&self.action_transport, &self.domain_event) {
@@ -266,11 +272,20 @@ async fn deliver_to<T: ReplyOutput>(
     };
     let (result, ()) = tokio::join!(compute, consume);
     let snapshot = progress.borrow().clone();
-    let final_content = match result {
-        Ok(reply) => reply.content,
+    let (final_content, sticker_ref) = match result {
+        Ok(reply) => {
+            let sticker_ref = reply.sticker.and_then(|sticker| {
+                reply
+                    .context
+                    .persona
+                    .as_ref()
+                    .map(|persona| (persona.id.clone(), sticker))
+            });
+            (reply.content, sticker_ref)
+        }
         Err(error) => {
             tracing::warn!(%error, "Background Agent run failed");
-            format!("Agent 任务失败：{error}")
+            (format!("Agent 任务失败：{error}"), None)
         }
     };
     if delivery.failed {
@@ -292,6 +307,7 @@ async fn deliver_to<T: ReplyOutput>(
                         .map(|_| ())
                 } else {
                     output.text(final_content).await;
+                    send_persona_sticker(output, sticker_ref).await;
                     return;
                 }
             }
@@ -311,6 +327,7 @@ async fn deliver_to<T: ReplyOutput>(
             output
                 .text("AI 回复投递中断，正文未自动重发。".into())
                 .await;
+            return;
         }
     } else {
         // 首轮推理被取消、失败或进入后续工具轮次时，
@@ -318,8 +335,51 @@ async fn deliver_to<T: ReplyOutput>(
         if delivery.opened {
             let _ = delivery.command("cancel", None).await;
         }
-        if delivery.sent != final_content {
+        if delivery.sent != final_content
+            && (!final_content.trim().is_empty() || sticker_ref.is_none())
+        {
             output.text(final_content).await;
+        }
+    }
+    send_persona_sticker(output, sticker_ref).await;
+}
+
+/// 读取并投递角色专属表情包图片（受路径规范与 5 MiB 上限保护，读取失败只记日志不中断主回复）。
+async fn send_persona_sticker<T: ReplyOutput>(
+    output: &T,
+    sticker_ref: Option<(String, nuono_app::persona::PersonaSticker)>,
+) {
+    const MAX_STICKER_BYTES: u64 = 5 * 1024 * 1024;
+    let Some((persona_id, sticker)) = sticker_ref else {
+        return;
+    };
+    if nuono_app::persona::validate_persona_id(&persona_id).is_err()
+        || nuono_app::persona::validate_asset_filename(
+            nuono_app::persona::PersonaAssetKind::Sticker,
+            &sticker.filename,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let path = crate::core::paths::Paths::root()
+        .persona_assets()
+        .join(&persona_id)
+        .join(&sticker.filename);
+    let Ok(metadata) = tokio::fs::symlink_metadata(&path).await else {
+        tracing::warn!(persona_id, filename = %sticker.filename, "角色表情包文件不存在，跳过发送");
+        return;
+    };
+    if !metadata.is_file() || metadata.len() > MAX_STICKER_BYTES {
+        return;
+    }
+    match tokio::fs::read(&path).await {
+        Ok(bytes) if !bytes.is_empty() => {
+            output.image(&bytes).await;
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(%error, persona_id, filename = %sticker.filename, "读取角色表情包失败");
         }
     }
 }

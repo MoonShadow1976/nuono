@@ -68,6 +68,12 @@ impl AgentStore for Database {
     ) -> Result<Option<nuono_app::persona::PersonaRecord>> {
         Database::resolve_ai_persona(self, key).await
     }
+    async fn resolve_default_ai_persona(
+        &self,
+        is_group: bool,
+    ) -> Result<Option<nuono_app::persona::PersonaRecord>> {
+        Database::resolve_default_ai_persona(self, is_group).await
+    }
     async fn create_agent_children(
         &self,
         parent: AgentRunRecord,

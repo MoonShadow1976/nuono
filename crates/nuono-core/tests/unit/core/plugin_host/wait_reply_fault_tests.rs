@@ -130,6 +130,7 @@ fn context(sender: mpsc::Sender<TransportFrame>) -> RuntimeEventContext<'static>
         is_message: true,
         is_notice: false,
         service_only: false,
+        quote_reply: true,
         reply_attempts: AtomicUsize::new(0),
         reply_ok: AtomicUsize::new(0),
     }

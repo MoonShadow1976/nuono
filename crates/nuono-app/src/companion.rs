@@ -54,6 +54,12 @@ impl CompanionCard {
             language: self.language.clone(),
             tts_provider: None,
             voice_id: None,
+            scope: crate::persona::PersonaScope::AssignedGroups,
+            trigger_keywords: Vec::new(),
+            poke_enabled: false,
+            capability_tier: crate::persona::PersonaCapabilityTier::FollowGlobal,
+            reply_length: crate::persona::PersonaReplyLength::Balanced,
+            stickers: Vec::new(),
             revision: self.revision,
             updated_at: self.updated_at.clone(),
         }

@@ -105,9 +105,10 @@ pub async fn test_model_connection(db: &Database, model_id: i64) -> Result<Model
                 .connect_timeout(Duration::from_secs(5))
                 .build()
                 .map_err(|error| NuonoError::Internal(error.to_string()))?;
-            let vectors = nuono_ai_provider::embedding::embed_with_usage(
+            let vectors = nuono_ai_provider::embedding::embed_for_protocol_with_usage(
                 &client,
                 &model.base_url,
+                &model.protocol,
                 &model.model_id,
                 api_key,
                 &["ping".to_string()],

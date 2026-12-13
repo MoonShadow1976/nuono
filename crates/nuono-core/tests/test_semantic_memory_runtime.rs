@@ -48,6 +48,7 @@ impl AiService for ChatRecorder {
             id: "fixture-response".into(),
             model: "fixture-chat".into(),
             content: "收到".into(),
+            reasoning: None,
             usage: UsageInfo {
                 prompt_tokens: 1,
                 completion_tokens: 1,

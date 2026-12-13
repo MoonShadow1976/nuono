@@ -11,7 +11,7 @@ publish.workspace = true
 
 [features]
 # 图片像素编码按需开启；设置与宿主策略读取始终可用。
-image = ["dep:image"]
+image = ["dep:nuono-canvas"]
 # 仅当已安装的源码插件显式启用时才链接内置浏览器引擎。
 obscura = ["dep:obscura-browser", "dep:obscura-js"]
 # 接入现有或本地 MCP 服务，并复用统一的插件工具生命周期与权限策略。
@@ -47,7 +47,7 @@ once_cell = { workspace = true }
 futures = { workspace = true }
 http = "1.1"
 metrics = { workspace = true }
-image = { workspace = true, optional = true }
+nuono-canvas = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum = { workspace = true }

@@ -55,12 +55,7 @@ struct Script {
 #[async_trait]
 impl AiService for Script {
     async fn chat(&self, request: ChatRequest) -> std::result::Result<ChatResponse, AiError> {
-        let task = request
-            .messages
-            .iter()
-            .find(|message| message.role == MessageRole::User)
-            .map(|message| message.content.clone())
-            .unwrap_or_default();
+        let task = request_task(&request).to_owned();
         self.requests.lock().unwrap().push(request);
         let routed = self
             .routes
@@ -96,6 +91,7 @@ impl AiService for Script {
                 id: response.id,
                 model: response.model,
                 delta_content: response.content,
+                delta_reasoning: response.reasoning.unwrap_or_default(),
                 finish_reason: Some("stop".into()),
                 tool_call_deltas: Vec::new(),
             }))
@@ -285,6 +281,7 @@ fn step(text: &str, calls: Vec<ChatToolCall>) -> Step {
             id: "response".into(),
             model: "test-model".into(),
             content: text.into(),
+            reasoning: None,
             usage: UsageInfo {
                 prompt_tokens: 20,
                 completion_tokens: 10,
@@ -2398,12 +2395,16 @@ async fn collecting_parent_never_replays_an_interrupted_running_child() {
 }
 
 fn request_task(request: &ChatRequest) -> &str {
-    request
+    let raw = request
         .messages
         .iter()
         .find(|message| message.role == MessageRole::User)
         .map(|message| message.content.as_str())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Some((before, _)) = raw.rsplit_once("\n\n[当前本地时间：") {
+        return before;
+    }
+    raw
 }
 
 fn task_requests(h: &Harness, task: &str) -> Vec<ChatRequest> {
@@ -3751,15 +3752,22 @@ fn has_prompt(request: &ChatRequest, text: &str) -> bool {
 
 #[tokio::test]
 async fn persona_switch_isolates_history_and_disabled_binding_uses_global_prompt() {
+    use nuono_app::persona::{DEFAULT_ASSISTANT_PERSONA_ID, PersonaScope};
+
     let h = Harness::new(vec![
         step("A first reply", vec![]),
         step("A second reply", vec![]),
         step("B reply", vec![]),
         step("global reply", vec![]),
+        step("private reply", vec![]),
     ])
     .await;
-    h.config.0.write().await.system_prompt = Some("宿主全局要求".into());
     h.config.0.write().await.agent_memory_enabled = true;
+    let mut fallback = persona_input("默认助手", "全局兜底助手设定");
+    fallback.scope = PersonaScope::Global;
+    h.db.create_ai_persona(DEFAULT_ASSISTANT_PERSONA_ID, fallback)
+        .await
+        .unwrap();
     h.db.create_ai_persona(PERSONA_A, persona_input("小菲比", "角色 A 特有性格"))
         .await
         .unwrap();
@@ -3824,9 +3832,25 @@ async fn persona_switch_isolates_history_and_disabled_binding_uses_global_prompt
         .unwrap()
         .await
         .unwrap();
-    assert!(fourth.context.persona.is_none());
+    assert_eq!(
+        fourth.context.persona.as_ref().map(|p| p.id.as_str()),
+        Some(DEFAULT_ASSISTANT_PERSONA_ID)
+    );
+    // 私聊同样命中全局启用角色卡。
+    let fifth = h
+        .runtime()
+        .submit_text(context("私聊你好"))
+        .await
+        .unwrap()
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(
+        fifth.context.persona.as_ref().map(|p| p.id.as_str()),
+        Some(DEFAULT_ASSISTANT_PERSONA_ID)
+    );
     let requests = h.script.requests.lock().unwrap();
-    assert!(!has_prompt(&requests[0], "宿主全局要求"));
+    assert!(!has_prompt(&requests[0], "全局兜底助手设定"));
     assert!(has_prompt(&requests[0], "角色 A 特有性格"));
     assert!(has_prompt(&requests[1], "A private session memory"));
     assert!(
@@ -3843,9 +3867,93 @@ async fn persona_switch_isolates_history_and_disabled_binding_uses_global_prompt
             .iter()
             .any(|m| m.content.contains("A first reply") || m.content == "A first user")
     );
-    assert!(has_prompt(&requests[3], "宿主全局要求"));
+    assert!(has_prompt(&requests[3], "全局兜底助手设定"));
     assert!(!has_prompt(&requests[3], "角色 B 特有性格"));
     assert!(!has_prompt(&requests[3], "A private session memory"));
+    assert!(has_prompt(&requests[4], "全局兜底助手设定"));
+}
+
+#[tokio::test]
+async fn persona_keyword_trigger_reply_length_and_chat_only_tier() {
+    use nuono_app::persona::{PersonaCapabilityTier, PersonaReplyLength};
+
+    let h = Harness::new(vec![step("收到啦，今天吃拉面", vec![])]).await;
+    h.config.0.write().await.agent_autonomy = "low_risk_tools".into();
+
+    let mut cfg = persona_input("小菲比", "元气活泼的群聊伙伴");
+    cfg.trigger_keywords = vec!["小菲比".into(), "Phoebe".into()];
+    cfg.capability_tier = PersonaCapabilityTier::ChatOnly;
+    cfg.reply_length = PersonaReplyLength::Brief;
+    h.db.create_ai_persona(PERSONA_A, cfg).await.unwrap();
+    bind_persona(&h, PERSONA_A).await;
+
+    // 群聊普通消息未命中关键词且未 @ 或 /ai 时不应触发。
+    let mut ignored = context("今天天气不错");
+    ignored.message_type = "group".into();
+    ignored.group_id = Some(300);
+    assert!(h.runtime().submit_text(ignored).await.unwrap().is_none());
+
+    // 命中角色触发关键词时无需 @ 或 /ai 即可直接触发，且生效纯聊天档位与简短篇幅引导。
+    let mut matched = context("小菲比 今晚吃什么");
+    matched.message_type = "group".into();
+    matched.group_id = Some(300);
+    let reply = h
+        .runtime()
+        .submit_text(matched)
+        .await
+        .unwrap()
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(reply.content, "收到啦，今天吃拉面");
+
+    let requests = h.script.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(has_prompt(&requests[0], "元气活泼的群聊伙伴"));
+    assert!(has_prompt(&requests[0], "回复篇幅偏好：尽量简短自然"));
+    assert!(
+        requests[0].tools.is_empty(),
+        "纯聊天档位不得向模型暴露任何工具"
+    );
+}
+
+#[tokio::test]
+async fn persona_sticker_prompt_and_reply_extraction_work_in_chat_only_mode() {
+    use nuono_app::persona::{PersonaCapabilityTier, PersonaSticker};
+
+    let h = Harness::new(vec![step("好耶，一起去吃拉面吧！[sticker:开心]", vec![])]).await;
+    let mut cfg = persona_input("小菲比", "元气活泼");
+    cfg.capability_tier = PersonaCapabilityTier::ChatOnly;
+    h.db.create_ai_persona(PERSONA_A, cfg).await.unwrap();
+    h.db.add_persona_sticker(
+        PERSONA_A,
+        PersonaSticker {
+            id: PERSONA_B.into(),
+            label: "开心".into(),
+            filename: format!("{PERSONA_B}.png"),
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    bind_persona(&h, PERSONA_A).await;
+
+    let reply = h
+        .runtime()
+        .submit_text(persona_group("今天吃什么"))
+        .await
+        .unwrap()
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(reply.content, "好耶，一起去吃拉面吧！");
+    assert_eq!(
+        reply.sticker.as_ref().map(|s| s.label.as_str()),
+        Some("开心")
+    );
+
+    let requests = h.script.requests.lock().unwrap();
+    assert!(has_prompt(&requests[0], "专属表情包（可用标签：开心）"));
 }
 
 #[tokio::test]

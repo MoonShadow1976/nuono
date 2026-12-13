@@ -1,17 +1,16 @@
 use super::*;
-use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 const BOUNDARY: &str = "persona-upload-fault";
 
 fn multipart(revision: i64) -> Body {
-    let mut image = Cursor::new(Vec::new());
-    image::DynamicImage::new_rgba8(8, 8)
-        .write_to(&mut image, image::ImageFormat::Png)
+    let image = nuono_canvas::Canvas::transparent(8, 8)
+        .unwrap()
+        .encode_png()
         .unwrap();
     let mut bytes = format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"revision\"\r\n\r\n{revision}\r\n--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"image.png\"\r\nContent-Type: image/png\r\n\r\n").into_bytes();
-    bytes.extend(image.into_inner());
+    bytes.extend(image);
     bytes.extend(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
     Body::from(bytes)
 }
@@ -128,7 +127,7 @@ async fn disconnected_accepted_persona_upload_keeps_capacity_and_publishes_one_c
         .map(|entry| entry.unwrap().file_name())
         .collect::<Vec<_>>();
     assert_eq!(files, [std::ffi::OsString::from(&filename)]);
-    assert!(image::open(directory.join(filename)).is_ok());
+    assert!(nuono_canvas::Image::open(directory.join(filename)).is_ok());
     drop(other);
     f.close().await;
 }

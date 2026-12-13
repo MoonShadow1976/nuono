@@ -3,6 +3,274 @@ use nuono_error::{NuonoError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// 角色卡生效范围：控制仅作用于指定群聊，还是作为全局群聊或私聊的兜底角色。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonaScope {
+    /// 仅对「群组分配」里明确勾选的群聊生效。
+    #[default]
+    AssignedGroups,
+    /// 作为所有未单独绑定角色的群聊兜底角色。
+    AllGroups,
+    /// 作为所有聊天软件私聊的默认角色。
+    AllPrivate,
+    /// 同时兜底所有未单独绑定角色的群聊与所有聊天软件私聊。
+    Global,
+}
+
+impl PersonaScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AssignedGroups => "assigned_groups",
+            Self::AllGroups => "all_groups",
+            Self::AllPrivate => "all_private",
+            Self::Global => "global",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "all_groups" => Self::AllGroups,
+            "all_private" => Self::AllPrivate,
+            "global" => Self::Global,
+            _ => Self::AssignedGroups,
+        }
+    }
+
+    pub const fn covers_groups(self) -> bool {
+        matches!(self, Self::AllGroups | Self::Global)
+    }
+
+    pub const fn covers_private(self) -> bool {
+        matches!(self, Self::AllPrivate | Self::Global)
+    }
+
+    pub const fn without_groups(self) -> Self {
+        match self {
+            Self::Global => Self::AllPrivate,
+            Self::AllGroups => Self::AssignedGroups,
+            other => other,
+        }
+    }
+
+    pub const fn without_private(self) -> Self {
+        match self {
+            Self::Global => Self::AllGroups,
+            Self::AllPrivate => Self::AssignedGroups,
+            other => other,
+        }
+    }
+}
+
+/// 首次初始化 AI 模块时自动创建的默认助手角色卡常量。
+pub const DEFAULT_ASSISTANT_PERSONA_ID: &str = "00000000-0000-4000-8000-000000000001";
+pub const DEFAULT_ASSISTANT_PERSONA_NAME: &str = "默认助手";
+pub const DEFAULT_ASSISTANT_PERSONA_DESC: &str = "开箱即用的通用助手，未单独分配角色的会话默认使用";
+pub const DEFAULT_ASSISTANT_PERSONA_PROMPT: &str =
+    "回答简洁自然、友好真诚，优先给出明确结论；不确定的信息直接说明，不编造事实。";
+
+/// 单角色可配置的工具能力档位（上限始终受全局工具权限约束）。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonaCapabilityTier {
+    /// 跟随全局工具权限配置。
+    #[default]
+    FollowGlobal,
+    /// 纯聊天模式，不向模型暴露任何工具。
+    ChatOnly,
+    /// 常用只读与低风险工具（受全局权限上限约束）。
+    LowRisk,
+}
+
+impl PersonaCapabilityTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FollowGlobal => "follow_global",
+            Self::ChatOnly => "chat_only",
+            Self::LowRisk => "low_risk",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "chat_only" => Self::ChatOnly,
+            "low_risk" => Self::LowRisk,
+            _ => Self::FollowGlobal,
+        }
+    }
+}
+
+/// 单角色回复篇幅偏好，通过追加系统提示词引导表达风格。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonaReplyLength {
+    /// 适中，不额外限制篇幅。
+    #[default]
+    Balanced,
+    /// 简短自然，贴近日常群聊节奏。
+    Brief,
+    /// 详细展开，条理清晰地完整说明。
+    Detailed,
+}
+
+impl PersonaReplyLength {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::Brief => "brief",
+            Self::Detailed => "detailed",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "brief" => Self::Brief,
+            "detailed" => Self::Detailed,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub const fn prompt_guidance(self) -> Option<&'static str> {
+        match self {
+            Self::Balanced => None,
+            Self::Brief => Some(
+                "回复篇幅偏好：尽量简短自然，控制在 1～2 句话左右（约 60 字以内），贴近真实群聊节奏，不要长篇大论。",
+            ),
+            Self::Detailed => {
+                Some("回复篇幅偏好：可以充分展开并详细说明，条理清晰，必要时补充背景与细节。")
+            }
+        }
+    }
+}
+
+/// 单个角色最多允许配置的触发关键词数量。
+pub const MAX_TRIGGER_KEYWORDS: usize = 20;
+
+/// 单个角色最多允许上传的专属表情包数量。
+pub const MAX_PERSONA_STICKERS: usize = 30;
+
+/// 角色专属表情包条目：绑定简短情绪标签与托管图片文件名。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+pub struct PersonaSticker {
+    pub id: String,
+    pub label: String,
+    pub filename: String,
+}
+
+/// 校验并规整表情包情绪标签（1～24 个字符，不含方括号与控制字符）。
+pub fn validate_sticker_label(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 24
+        || trimmed.contains(['\0', '\n', '\r', '[', ']', '【', '】'])
+    {
+        return Err(NuonoError::Validation(
+            "情绪标签不能为空，不超过 24 个字符，且不能包含方括号或换行".into(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// 从模型回复文本中提取并剥离 `[sticker:标签]`（兼容全角 `【sticker:标签】`），
+/// 无论标签是否存在都会彻底清除标记，避免原始标记泄漏给聊天用户。
+pub fn extract_persona_sticker(
+    text: &str,
+    stickers: &[PersonaSticker],
+) -> (String, Option<PersonaSticker>) {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut matched_label: Option<String> = None;
+
+    while let Some((open_idx, open_len, close_char)) = find_sticker_open(rest) {
+        cleaned.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + open_len..];
+        let Some(close_idx) = after_open.find(close_char) else {
+            // 未闭合的括号保持原样，避免误删普通文本。
+            cleaned.push_str(&rest[open_idx..]);
+            rest = "";
+            break;
+        };
+        let inner = after_open[..close_idx].trim();
+        if let Some(label) = strip_sticker_prefix(inner) {
+            if matched_label.is_none() && !label.is_empty() {
+                matched_label = Some(label.to_owned());
+            }
+        } else {
+            // 不是 sticker 标记，保留原方括号内容。
+            cleaned
+                .push_str(&rest[open_idx..open_idx + open_len + close_idx + close_char.len_utf8()]);
+        }
+        rest = &after_open[close_idx + close_char.len_utf8()..];
+    }
+    cleaned.push_str(rest);
+
+    let chosen = matched_label.and_then(|label| {
+        let lower = label.to_lowercase();
+        let candidates: Vec<&PersonaSticker> = stickers
+            .iter()
+            .filter(|s| s.label.trim().to_lowercase() == lower)
+            .collect();
+        if candidates.is_empty() {
+            None
+        } else if candidates.len() == 1 {
+            Some(candidates[0].clone())
+        } else {
+            let idx = (rand::random::<u64>() as usize) % candidates.len();
+            Some(candidates[idx].clone())
+        }
+    });
+
+    (cleaned.trim().to_owned(), chosen)
+}
+
+fn find_sticker_open(s: &str) -> Option<(usize, usize, char)> {
+    let ascii = s.find('[').map(|i| (i, 1, ']'));
+    let full = s.find('【').map(|i| (i, '【'.len_utf8(), '】'));
+    match (ascii, full) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn strip_sticker_prefix(inner: &str) -> Option<&str> {
+    let head = inner.get(..7)?;
+    if !head.eq_ignore_ascii_case("sticker") {
+        return None;
+    }
+    let rest = &inner[7..];
+    rest.strip_prefix(':')
+        .or_else(|| rest.strip_prefix('：'))
+        .map(str::trim)
+}
+
+/// 规范化并校验触发关键词列表：去首尾空白、过滤空词、忽略大小写去重并限制上限。
+pub fn normalize_trigger_keywords(keywords: &[String]) -> Result<Vec<String>> {
+    let mut normalized = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in keywords {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 64 || trimmed.contains('\0') {
+            return Err(NuonoError::Validation(
+                "触发关键词过长或包含无效字符".into(),
+            ));
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            if normalized.len() >= MAX_TRIGGER_KEYWORDS {
+                return Err(NuonoError::Validation(format!(
+                    "触发关键词最多配置 {MAX_TRIGGER_KEYWORDS} 个"
+                )));
+            }
+            normalized.push(trimmed.to_owned());
+        }
+    }
+    Ok(normalized)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PersonaRecord {
     pub id: String,
@@ -17,6 +285,18 @@ pub struct PersonaRecord {
     pub language: String,
     pub tts_provider: Option<String>,
     pub voice_id: Option<String>,
+    #[serde(default)]
+    pub scope: PersonaScope,
+    #[serde(default)]
+    pub trigger_keywords: Vec<String>,
+    #[serde(default)]
+    pub poke_enabled: bool,
+    #[serde(default)]
+    pub capability_tier: PersonaCapabilityTier,
+    #[serde(default)]
+    pub reply_length: PersonaReplyLength,
+    #[serde(default)]
+    pub stickers: Vec<PersonaSticker>,
     #[serde(with = "nuono_domain::scalar::i64_string")]
     pub revision: i64,
     pub updated_at: String,
@@ -40,6 +320,16 @@ pub struct PersonaInput {
     pub tts_provider: Option<String>,
     #[serde(default)]
     pub voice_id: Option<String>,
+    #[serde(default)]
+    pub scope: PersonaScope,
+    #[serde(default)]
+    pub trigger_keywords: Vec<String>,
+    #[serde(default)]
+    pub poke_enabled: bool,
+    #[serde(default)]
+    pub capability_tier: PersonaCapabilityTier,
+    #[serde(default)]
+    pub reply_length: PersonaReplyLength,
 }
 fn enabled_default() -> bool {
     true
@@ -58,6 +348,11 @@ impl Default for PersonaInput {
             language: language_default(),
             tts_provider: None,
             voice_id: None,
+            scope: PersonaScope::AssignedGroups,
+            trigger_keywords: Vec::new(),
+            poke_enabled: false,
+            capability_tier: PersonaCapabilityTier::FollowGlobal,
+            reply_length: PersonaReplyLength::Balanced,
         }
     }
 }
@@ -76,6 +371,7 @@ impl PersonaInput {
                 bounded(value, label, max, false)?;
             }
         }
+        normalize_trigger_keywords(&self.trigger_keywords)?;
         Ok(())
     }
 }
@@ -100,7 +396,7 @@ impl PersonaBindingKey {
     pub fn validate(&self) -> Result<()> {
         if !matches!(
             self.platform.as_str(),
-            "onebot" | "telegram" | "discord" | "feishu" | "qq_official"
+            "onebot" | "milky" | "telegram" | "discord" | "feishu" | "qq_official"
         ) {
             return Err(NuonoError::Validation("不支持的角色绑定平台".into()));
         }
@@ -194,6 +490,7 @@ pub enum PersonaAssetKind {
     Avatar,
     Portrait,
     ReferenceAudio,
+    Sticker,
 }
 pub fn validate_persona_id(id: &str) -> Result<()> {
     let valid = id.len() == 36
@@ -218,6 +515,9 @@ pub fn validate_asset_filename(kind: PersonaAssetKind, filename: &str) -> Result
     let valid = match kind {
         PersonaAssetKind::Avatar | PersonaAssetKind::Portrait => {
             matches!(extension, "png" | "jpg" | "jpeg" | "webp")
+        }
+        PersonaAssetKind::Sticker => {
+            matches!(extension, "png" | "jpg" | "jpeg" | "webp" | "gif")
         }
         PersonaAssetKind::ReferenceAudio => {
             matches!(extension, "wav" | "mp3" | "ogg" | "flac" | "m4a")
@@ -252,10 +552,23 @@ pub trait PersonaStore: Send + Sync {
         filename: Option<String>,
         expected_revision: i64,
     ) -> Result<PersonaRecord>;
+    async fn add_persona_sticker(
+        &self,
+        id: &str,
+        sticker: PersonaSticker,
+        expected_revision: i64,
+    ) -> Result<PersonaRecord>;
+    async fn remove_persona_sticker(
+        &self,
+        id: &str,
+        sticker_id: &str,
+        expected_revision: i64,
+    ) -> Result<PersonaRecord>;
     async fn list_ai_persona_bindings(&self) -> Result<Vec<PersonaBinding>>;
     async fn upsert_ai_persona_binding(&self, binding: PersonaBinding) -> Result<()>;
     async fn remove_ai_persona_binding(&self, key: &PersonaBindingKey) -> Result<()>;
     async fn resolve_ai_persona(&self, key: &PersonaBindingKey) -> Result<Option<PersonaRecord>>;
+    async fn resolve_default_ai_persona(&self, is_group: bool) -> Result<Option<PersonaRecord>>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -302,6 +615,42 @@ impl TtsProvider for UnconfiguredTtsProvider {
     }
 }
 impl PersonaRecord {
+    /// 生成角色专属表情包的使用提示词（无表情包时返回 `None`）。
+    pub fn sticker_prompt_guidance(&self) -> Option<String> {
+        let mut labels = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for sticker in &self.stickers {
+            let label = sticker.label.trim();
+            if !label.is_empty() && seen.insert(label.to_lowercase()) {
+                labels.push(label);
+            }
+        }
+        if labels.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "你拥有专属表情包（可用标签：{}）。仅在情绪非常贴合时，可在回复末尾附带最多一个 `[sticker:标签]`（例如 `[sticker:{}]`），平时不必每句都发，不要编造列表之外的标签。",
+            labels.join("、"),
+            labels[0]
+        ))
+    }
+
+    /// 判断消息正文是否命中当前角色配置的任意触发关键词（忽略大小写）。
+    pub fn matches_trigger_keyword(&self, text: &str) -> bool {
+        if self.trigger_keywords.is_empty() {
+            return false;
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let lower = trimmed.to_lowercase();
+        self.trigger_keywords.iter().any(|keyword| {
+            let needle = keyword.trim();
+            !needle.is_empty() && lower.contains(&needle.to_lowercase())
+        })
+    }
+
     pub fn tts_request(&self, text: impl Into<String>) -> TtsRequest {
         TtsRequest {
             text: text.into(),

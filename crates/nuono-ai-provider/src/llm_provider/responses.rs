@@ -214,6 +214,7 @@ fn parse_response(
         .as_array()
         .ok_or_else(|| AiError::ResponseParseFailed("Responses 缺少 output".into()))?;
     let mut content = String::new();
+    let mut reasoning = String::new();
     let mut calls = Vec::new();
     let mut continuation = Vec::new();
     for item in output {
@@ -248,9 +249,23 @@ fn parse_response(
                     arguments,
                 });
             }
-            Some("reasoning") if item["encrypted_content"].is_string() => {
-                continuation
-                    .push(serde_json::json!({"endpoint":endpoint,"model":model,"item":item}));
+            Some("reasoning") => {
+                if let Some(summaries) = item["summary"].as_array() {
+                    for part in summaries {
+                        if let Some(text) = part["text"].as_str()
+                            && !text.is_empty()
+                        {
+                            if !reasoning.is_empty() {
+                                reasoning.push('\n');
+                            }
+                            reasoning.push_str(text);
+                        }
+                    }
+                }
+                if item["encrypted_content"].is_string() {
+                    continuation
+                        .push(serde_json::json!({"endpoint":endpoint,"model":model,"item":item}));
+                }
             }
             _ => {}
         }
@@ -260,6 +275,7 @@ fn parse_response(
         id: value["id"].as_str().unwrap_or_default().into(),
         model: value["model"].as_str().unwrap_or(model).into(),
         content,
+        reasoning: (!reasoning.trim().is_empty()).then_some(reasoning),
         finish_reason: Some(
             if calls.is_empty() {
                 "stop"
@@ -322,6 +338,7 @@ fn parse_event(
                 id: String::new(),
                 model: model.to_owned(),
                 delta_content: String::new(),
+                delta_reasoning: String::new(),
                 finish_reason: None,
                 tool_call_deltas: vec![nuono_ai::ChatStreamToolCallDelta {
                     index,
@@ -336,6 +353,20 @@ fn parse_event(
                 }],
             }))
         }
+        "response.reasoning_summary_text.delta" => {
+            let delta = event["delta"].as_str().unwrap_or_default();
+            if delta.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(ChatStreamChunk {
+                id: String::new(),
+                model: model.to_owned(),
+                delta_content: String::new(),
+                delta_reasoning: delta.to_owned(),
+                finish_reason: None,
+                tool_call_deltas: Vec::new(),
+            }))
+        }
         "response.output_text.delta" | "response.refusal.delta" | "response.completed" => {
             let has_function_calls = kind == "response.completed"
                 && event["response"]["output"].as_array().is_some_and(|items| {
@@ -347,6 +378,7 @@ fn parse_event(
                 id: event["response"]["id"].as_str().unwrap_or_default().into(),
                 model: event["response"]["model"].as_str().unwrap_or(model).into(),
                 delta_content: event["delta"].as_str().unwrap_or_default().into(),
+                delta_reasoning: String::new(),
                 finish_reason: (kind == "response.completed").then(|| {
                     if has_function_calls {
                         "tool_calls".into()

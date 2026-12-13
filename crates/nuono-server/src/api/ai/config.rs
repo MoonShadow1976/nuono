@@ -18,11 +18,16 @@ pub struct AiConfigResponse {
     pub endpoint: Option<String>,
     pub temperature: f32,
     pub max_tokens: u32,
-    pub system_prompt: Option<String>,
+    pub run_max_rounds: u32,
+    pub run_max_tool_calls: u32,
+    pub run_max_tokens: u64,
+    pub run_timeout_secs: u64,
     /// 全站 AI 总开关。
     pub enabled: bool,
     /// 机器人自动回复子开关。
     pub reply_enabled: bool,
+    /// 机器人自动回复时是否引用原消息。
+    pub quote_reply: bool,
     pub provider_fallback_chain: Vec<String>,
     pub provider_timeout_secs: u64,
     pub provider_health_fuse_enabled: bool,
@@ -87,9 +92,13 @@ pub(super) async fn get_ai_config(
         } else {
             ai.max_tokens
         },
-        system_prompt: ai.system_prompt,
+        run_max_rounds: ai.run_max_rounds.clamp(1, 100),
+        run_max_tool_calls: ai.run_max_tool_calls.clamp(1, 256),
+        run_max_tokens: ai.run_max_tokens.clamp(1_000, 2_000_000),
+        run_timeout_secs: ai.run_timeout_secs.clamp(10, 900),
         enabled: ai.enabled,
         reply_enabled: ai.reply_enabled,
+        quote_reply: ai.quote_reply,
         provider_fallback_chain: ai.provider_fallback_chain,
         provider_timeout_secs: ai.provider_timeout_secs,
         provider_health_fuse_enabled: ai.provider_health_fuse_enabled,
@@ -129,9 +138,13 @@ pub struct UpdateAiConfigPayload {
     pub endpoint: Option<String>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
-    pub system_prompt: Option<String>,
+    pub run_max_rounds: Option<u32>,
+    pub run_max_tool_calls: Option<u32>,
+    pub run_max_tokens: Option<u64>,
+    pub run_timeout_secs: Option<u64>,
     pub enabled: Option<bool>,
     pub reply_enabled: Option<bool>,
+    pub quote_reply: Option<bool>,
     pub provider_fallback_chain: Option<Vec<String>>,
     pub provider_timeout_secs: Option<u64>,
     pub provider_health_fuse_enabled: Option<bool>,
@@ -171,9 +184,13 @@ pub(super) fn build_ai_config_patch(
         endpoint,
         temperature,
         max_tokens,
-        system_prompt,
+        run_max_rounds,
+        run_max_tool_calls,
+        run_max_tokens,
+        run_timeout_secs,
         enabled,
         reply_enabled,
+        quote_reply,
         provider_fallback_chain,
         provider_timeout_secs,
         provider_health_fuse_enabled,
@@ -222,14 +239,29 @@ pub(super) fn build_ai_config_patch(
     if let Some(v) = max_tokens {
         insert("max_tokens", serde_json::json!(v.max(1)));
     }
-    if let Some(v) = system_prompt {
-        insert("system_prompt", serde_json::json!(v));
+    if let Some(v) = run_max_rounds {
+        insert("run_max_rounds", serde_json::json!(v.clamp(1, 100)));
+    }
+    if let Some(v) = run_max_tool_calls {
+        insert("run_max_tool_calls", serde_json::json!(v.clamp(1, 256)));
+    }
+    if let Some(v) = run_max_tokens {
+        insert(
+            "run_max_tokens",
+            serde_json::json!(v.clamp(1_000, 2_000_000)),
+        );
+    }
+    if let Some(v) = run_timeout_secs {
+        insert("run_timeout_secs", serde_json::json!(v.clamp(10, 900)));
     }
     if let Some(v) = enabled {
         insert("enabled", serde_json::json!(v));
     }
     if let Some(v) = reply_enabled {
         insert("reply_enabled", serde_json::json!(v));
+    }
+    if let Some(v) = quote_reply {
+        insert("quote_reply", serde_json::json!(v));
     }
     if let Some(v) = provider_fallback_chain {
         insert(
@@ -356,7 +388,12 @@ pub(super) async fn update_ai_config(
         Err(message) => return ApiResponse::bad_request(message),
     };
     match state.config.update_patch(patch).await {
-        Ok(()) => ApiResponse::ok(()),
+        Ok(()) => {
+            if state.config.snapshot().await.ai.enabled {
+                let _ = state.db.seed_default_ai_persona_once().await;
+            }
+            ApiResponse::ok(())
+        }
         Err(error) => ApiResponse::from_err(&error),
     }
 }

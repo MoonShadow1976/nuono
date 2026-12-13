@@ -363,6 +363,39 @@ async fn cancel_saved_descendants(db: &dyn super::store::AgentStore, parent: &st
     Ok(())
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunDiagnostics {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub autonomy: String,
+    #[serde(default)]
+    pub available_tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunTraceStep {
+    pub round: u32,
+    /// 步骤类型：`thinking` / `tool_call` / `reply` / `error`。
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Checkpoint {
     /// 最近一次 running 声明的随机所有者；绝不作为权限暴露给工具。
@@ -389,6 +422,10 @@ pub(super) struct Checkpoint {
     pub(super) delegation: Option<PendingDelegation>,
     #[serde(default)]
     pub(super) children_spawned: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) diagnostics: Option<RunDiagnostics>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) trace: Vec<RunTraceStep>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRunView {
@@ -411,6 +448,10 @@ pub struct AgentRunView {
     pub approval_id: Option<i64>,
     pub reply: Option<String>,
     pub limits: RunLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<RunDiagnostics>,
+    #[serde(default)]
+    pub trace: Vec<RunTraceStep>,
     pub children: Vec<ChildRunView>,
 }
 /// Dashboard 列表投影：检查点、会话或完整回复都不会离开此视图对外暴露。
@@ -453,6 +494,7 @@ pub struct AgentRunReply {
     pub run_id: String,
     pub context: AgentContext,
     pub content: String,
+    pub sticker: Option<crate::persona::PersonaSticker>,
 }
 /// 已通过准入的 Agent 运行任务句柄，调用方可直接 `.await` 或交由宿主后台调度，避免阻塞入站事件处理。
 pub type AgentRunTask = Pin<Box<dyn Future<Output = Result<AgentRunReply>> + Send>>;
@@ -572,7 +614,20 @@ impl AgentRuntime {
 
     pub fn with_run_limits(mut self, limits: RunLimits) -> Self {
         self.limits = limits;
+        self.limits_override = true;
         self
+    }
+
+    pub(super) fn effective_run_limits(&self, cfg: &crate::settings::AIConfig) -> RunLimits {
+        if self.limits_override {
+            return self.limits.clone();
+        }
+        RunLimits {
+            max_rounds: cfg.run_max_rounds.clamp(1, 100),
+            max_tool_calls: cfg.run_max_tool_calls.clamp(1, 256),
+            max_tokens: cfg.run_max_tokens.clamp(1_000, 2_000_000),
+            timeout: Duration::from_secs(cfg.run_timeout_secs.clamp(10, 900)),
+        }
     }
 
     pub(super) fn acquire_run(&self, session: &str, id: &str) -> Result<RunGuard> {
@@ -642,6 +697,8 @@ impl AgentRuntime {
             approval_id: run.approval_id,
             reply: state.reply,
             limits: state.limits.unwrap_or_else(|| self.limits.clone()),
+            diagnostics: state.diagnostics,
+            trace: state.trace,
             children,
         }))
     }
@@ -783,10 +840,26 @@ impl AgentRuntime {
         if self.load_policy(&cfg).context_rejection(&ctx).is_some() {
             return Ok(None);
         }
+        if ctx.account_chat.is_none() && ctx.persona.is_none() {
+            ctx.persona = self.resolve_context_persona(&ctx).await?;
+        }
         let text = if ctx.account_chat.is_some() {
             Some(ctx.content.trim().to_string())
         } else {
-            self.clean_trigger_content(&ctx)
+            self.clean_trigger_content(&ctx).or_else(|| {
+                let is_group = matches!(ctx.message_type.as_str(), "group" | "channel");
+                let matched = is_group
+                    && ctx
+                        .persona
+                        .as_ref()
+                        .is_some_and(|persona| persona.matches_trigger_keyword(&ctx.content));
+                if matched {
+                    let trimmed = ctx.content.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                } else {
+                    None
+                }
+            })
         };
         let Some(text) = text else {
             // 将已准入的环境群消息保留为短期会话上下文，
@@ -794,10 +867,6 @@ impl AgentRuntime {
             if matches!(ctx.message_type.as_str(), "group" | "channel")
                 && validate_input(&ctx.content).is_ok()
             {
-                ctx.persona = match crate::persona::PersonaBindingKey::from_context(&ctx) {
-                    Some(key) => self.db.resolve_ai_persona(&key).await?,
-                    None => None,
-                };
                 self.db
                     .save_ai_conversation(
                         &ctx.session_id(),
@@ -887,6 +956,7 @@ impl AgentRuntime {
                         "已将补充消息加入当前任务"
                     }
                     .into(),
+                    sticker: None,
                 })
             })));
         }
@@ -895,12 +965,11 @@ impl AgentRuntime {
             |turn| crate::assistant::assistant_run_id(ctx.user_id, turn),
         );
         let guard = self.acquire_execution_run(&session, &id)?;
-        // 仅在新建任务时解析角色卡绑定；已在进行中的任务继续使用检查点中保存的角色卡快照，
+        // 仅在新建任务时固定角色卡快照；已在进行中的任务继续使用检查点中保存的角色卡快照，
         // 且取消与追加指令始终基于上方与角色卡无关的基础会话键定位。
-        ctx.persona = match crate::persona::PersonaBindingKey::from_context(&ctx) {
-            Some(key) => self.db.resolve_ai_persona(&key).await?,
-            None => None,
-        };
+        if ctx.account_chat.is_none() && ctx.persona.is_none() {
+            ctx.persona = self.resolve_context_persona(&ctx).await?;
+        }
         let mut messages = Vec::new();
         if let Some(chat) = &ctx.account_chat {
             messages.push(ChatMessage::system(&chat.system_prompt));
@@ -911,12 +980,33 @@ impl AgentRuntime {
                 messages.push(ChatMessage::user(personal));
             }
         } else if let Some(persona) = &ctx.persona {
-            messages.push(ChatMessage::system(format!(
+            let mut prompt = format!(
                 "当前角色名称：{}\n角色性格与表现设定：\n{}",
                 persona.name, persona.system_prompt
-            )));
-        } else if let Some(prompt) = &cfg.system_prompt {
+            );
+            if let Some(guidance) = persona.reply_length.prompt_guidance() {
+                prompt.push_str("\n\n");
+                prompt.push_str(guidance);
+            }
+            if let Some(sticker_guidance) = persona.sticker_prompt_guidance() {
+                prompt.push_str("\n\n");
+                prompt.push_str(&sticker_guidance);
+            }
             messages.push(ChatMessage::system(prompt));
+        }
+        // 静态时间规则放在固定系统前缀里（不含动态时间戳，不破坏前缀缓存），
+        // 配合末尾当前用户消息的动态时间标签，避免模型沿用训练记忆或历史回复里的旧年份。
+        const TIME_ANCHOR_RULE: &str = "时间基准：涉及当前日期、今年/最近/最新事件、版本号或联网搜索时，必须以最后一条用户消息附带的「当前本地时间」为准，不得沿用训练记忆或历史回复中猜测的旧年份。";
+        if let Some(first) = messages
+            .first_mut()
+            .filter(|m| m.role == crate::ai::MessageRole::System)
+        {
+            if !first.content.is_empty() {
+                first.content.push_str("\n\n");
+            }
+            first.content.push_str(TIME_ANCHOR_RULE);
+        } else {
+            messages.push(ChatMessage::system(TIME_ANCHOR_RULE));
         }
         if cfg.agent_memory_enabled
             && let Some(prompt) = self.load_memory_prompt(&ctx, &ctx.session_id()).await
@@ -943,6 +1033,9 @@ impl AgentRuntime {
             ctx.reply_to_snapshot.as_ref(),
             &history,
         );
+        // 把动态当前时间附在当前用户消息末尾（而非顶部 system 提示词），
+        // 既避免被群聊消息 JSON 头部淹没，又保证系统提示词与历史前缀不变，保住前缀缓存命中率。
+        current.content = format!("{}\n\n{}", current.content, current_time_tag());
         messages.push(current);
         trim_history_images(&mut messages);
         let state = Checkpoint {
@@ -957,11 +1050,13 @@ impl AgentRuntime {
             tokens: 0,
             active_ms: 0,
             reply: None,
-            limits: Some(self.limits.clone()),
+            limits: Some(self.effective_run_limits(&cfg)),
             child_limits: Some(self.child_limits.clone()),
             child_scope: None,
             delegation: None,
             children_spawned: 0,
+            diagnostics: None,
+            trace: Vec::new(),
         };
         let run = AgentRunRecord {
             id,
@@ -1001,6 +1096,20 @@ impl AgentRuntime {
             let reply = result?;
             Ok(runtime.collect_children(&id).await?.unwrap_or(reply))
         }))))
+    }
+
+    /// 解析当前聊天上下文应生效的角色卡：群聊/频道优先精确群组绑定，未命中时回退全局兜底角色；私聊直接匹配全局私聊/全局启用角色。
+    async fn resolve_context_persona(
+        &self,
+        ctx: &AgentContext,
+    ) -> Result<Option<crate::persona::PersonaRecord>> {
+        if let Some(key) = crate::persona::PersonaBindingKey::from_context(ctx)
+            && let Some(bound) = self.db.resolve_ai_persona(&key).await?
+        {
+            return Ok(Some(bound));
+        }
+        let is_group = matches!(ctx.message_type.as_str(), "group" | "channel");
+        self.db.resolve_default_ai_persona(is_group).await
     }
 
     /// 使用已落盘的工具审批结果恢复暂停的 Agent 任务（直接消费已保存的执行结果，绝不重复执行工具本身）。
@@ -1156,6 +1265,18 @@ impl AgentRuntime {
                 content = "任务已取消".into();
             }
         }
+        let sticker = if status == "completed" {
+            if let Some(persona) = &state.context.persona {
+                let (cleaned, chosen) =
+                    crate::persona::extract_persona_sticker(&content, &persona.stickers);
+                content = cleaned;
+                chosen
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         run.status = status.into();
         state.reply = Some(content.clone());
         if !self.checkpoint(run, state).await? {
@@ -1163,7 +1284,7 @@ impl AgentRuntime {
         }
         if !matches!(status, "waiting_approval" | "waiting_children") {
             self.cancel_child_runs(&run.id).await?;
-            if state.context.assistant_turn_id().is_none() {
+            if state.context.assistant_turn_id().is_none() && !content.trim().is_empty() {
                 self.db
                     .save_ai_conversation(
                         &history_session(run, state),
@@ -1177,6 +1298,7 @@ impl AgentRuntime {
             run_id: run.id.clone(),
             context: state.context.clone(),
             content,
+            sticker,
         })
     }
 
@@ -1449,6 +1571,27 @@ impl AgentRuntime {
                             images: Vec::new(),
                             elapsed_ms: 0,
                         });
+                        push_trace_step(
+                            &mut state.trace,
+                            RunTraceStep {
+                                round: state.rounds,
+                                kind: "tool_call".into(),
+                                model: None,
+                                tool_name: Some(execution.tool_name.clone()),
+                                status: Some(tool_status_code(execution.status).into()),
+                                input: Some(truncate_trace_text(
+                                    &execution.input.to_string(),
+                                    2048,
+                                )),
+                                output: Some(truncate_trace_text(
+                                    &execution.output.to_string(),
+                                    4096,
+                                )),
+                                reasoning: None,
+                                elapsed_ms: Some(execution.elapsed_ms),
+                                tokens: None,
+                            },
+                        );
                         if execution.status == ToolExecutionStatus::PendingApproval {
                             run.approval_id =
                                 nuono_domain::scalar::wire_i64(&execution.output["approval_id"]);
@@ -1555,6 +1698,12 @@ impl AgentRuntime {
                 {
                     tools.push(delegation_tool(&tools));
                 }
+                state.diagnostics = Some(RunDiagnostics {
+                    model: ai_cfg.model.clone(),
+                    autonomy: autonomy_code(autonomy).into(),
+                    available_tools: tools.iter().map(|tool| tool.name.clone()).collect(),
+                });
+                let round_started = Instant::now();
                 let mut messages = state.messages.clone();
                 if let Some(prompt) = self.tool_compat_prompt(autonomy, &tools) {
                     messages.insert(0, ChatMessage::system(prompt));
@@ -1609,6 +1758,15 @@ impl AgentRuntime {
                         },
                     )
                     .await;
+                if let Some(diag) = state.diagnostics.as_mut()
+                    && diag.model.trim().is_empty()
+                    && let Some(first_model) = candidates
+                        .iter()
+                        .map(|c| c.model.trim())
+                        .find(|m| !m.is_empty())
+                {
+                    diag.model = first_model.to_owned();
+                }
                 state.rounds += 1;
                 if !self.checkpoint(&mut run, &state).await? {
                     return Err(NuonoError::Conflict("任务状态已变化".into()));
@@ -1633,8 +1791,17 @@ impl AgentRuntime {
                         )
                         .await;
                 }
+                let round_elapsed_ms =
+                    round_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 let mut response = match result {
-                    Ok(Ok((response, _))) => response,
+                    Ok(Ok((response, _))) => {
+                        if let Some(diag) = state.diagnostics.as_mut()
+                            && !response.model.trim().is_empty()
+                        {
+                            diag.model = response.model.clone();
+                        }
+                        response
+                    }
                     Ok(Err(error)) => {
                         let status = if matches!(&error, crate::ai::AiError::Timeout(_)) {
                             "timed_out"
@@ -1646,14 +1813,49 @@ impl AgentRuntime {
                         } else {
                             format!("模型调用失败：{error}")
                         };
+                        push_trace_step(
+                            &mut state.trace,
+                            RunTraceStep {
+                                round: state.rounds,
+                                kind: "error".into(),
+                                model: state.diagnostics.as_ref().map(|d| d.model.clone()),
+                                tool_name: None,
+                                status: Some(status.into()),
+                                input: None,
+                                output: Some(truncate_trace_text(&message, 2048)),
+                                reasoning: None,
+                                elapsed_ms: Some(round_elapsed_ms),
+                                tokens: None,
+                            },
+                        );
                         return self.finish_run(&mut run, &mut state, status, message).await;
                     }
                     Err(_) => {
+                        push_trace_step(
+                            &mut state.trace,
+                            RunTraceStep {
+                                round: state.rounds,
+                                kind: "error".into(),
+                                model: state.diagnostics.as_ref().map(|d| d.model.clone()),
+                                tool_name: None,
+                                status: Some("timed_out".into()),
+                                input: None,
+                                output: Some("任务推理超时".into()),
+                                reasoning: None,
+                                elapsed_ms: Some(round_elapsed_ms),
+                                tokens: None,
+                            },
+                        );
                         return self
                             .finish_run(&mut run, &mut state, "timed_out", "任务推理超时".into())
                             .await;
                     }
                 };
+                if !response.model.trim().is_empty()
+                    && let Some(diag) = state.diagnostics.as_mut()
+                {
+                    diag.model = response.model.clone();
+                }
                 let used = response.usage.total_tokens.max(
                     response
                         .usage
@@ -1661,6 +1863,15 @@ impl AgentRuntime {
                         .saturating_add(response.usage.completion_tokens),
                 );
                 state.tokens = state.tokens.saturating_add(u64::from(used));
+                let round_model = (!response.model.trim().is_empty())
+                    .then(|| response.model.clone())
+                    .or_else(|| state.diagnostics.as_ref().map(|d| d.model.clone()));
+                let round_reasoning = response
+                    .reasoning
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| truncate_trace_text(s, 8192));
                 if response.tool_calls.is_empty()
                     && autonomy != AutonomyLevel::ReplyOnly
                     && let Some(call) = super::runtime::parse_tool_call(&response.content)
@@ -1672,6 +1883,38 @@ impl AgentRuntime {
                     });
                 }
                 if response.tool_calls.is_empty() {
+                    if let Some(reasoning) = round_reasoning {
+                        push_trace_step(
+                            &mut state.trace,
+                            RunTraceStep {
+                                round: state.rounds,
+                                kind: "thinking".into(),
+                                model: round_model.clone(),
+                                tool_name: None,
+                                status: None,
+                                input: None,
+                                output: None,
+                                reasoning: Some(reasoning),
+                                elapsed_ms: Some(round_elapsed_ms),
+                                tokens: Some(u64::from(used)),
+                            },
+                        );
+                    }
+                    push_trace_step(
+                        &mut state.trace,
+                        RunTraceStep {
+                            round: state.rounds,
+                            kind: "reply".into(),
+                            model: round_model,
+                            tool_name: None,
+                            status: Some("completed".into()),
+                            input: None,
+                            output: Some(truncate_trace_text(&response.content, 4096)),
+                            reasoning: None,
+                            elapsed_ms: Some(round_elapsed_ms),
+                            tokens: Some(u64::from(used)),
+                        },
+                    );
                     // 最终推理期间到达的输入再给一轮，而不是直接丢弃。
                     let queue_empty = {
                         let mut queue = guard
@@ -1729,6 +1972,24 @@ impl AgentRuntime {
                             .await;
                     }
                 }
+                if round_reasoning.is_some() || !response.content.trim().is_empty() {
+                    push_trace_step(
+                        &mut state.trace,
+                        RunTraceStep {
+                            round: state.rounds,
+                            kind: "thinking".into(),
+                            model: round_model,
+                            tool_name: None,
+                            status: None,
+                            input: None,
+                            output: (!response.content.trim().is_empty())
+                                .then(|| truncate_trace_text(&response.content, 2048)),
+                            reasoning: round_reasoning,
+                            elapsed_ms: Some(round_elapsed_ms),
+                            tokens: Some(u64::from(used)),
+                        },
+                    );
+                }
                 state.messages.push(
                     ChatMessage::assistant(response.content)
                         .with_tool_calls(response.tool_calls.clone())
@@ -1745,6 +2006,65 @@ pub(super) fn is_active(status: &str) -> bool {
         status,
         "queued" | "running" | "waiting_approval" | "waiting_children"
     )
+}
+
+const MAX_TRACE_STEPS: usize = 64;
+
+fn push_trace_step(trace: &mut Vec<RunTraceStep>, step: RunTraceStep) {
+    if trace.len() >= MAX_TRACE_STEPS {
+        trace.remove(0);
+    }
+    trace.push(step);
+}
+
+fn truncate_trace_text(raw: &str, max_chars: usize) -> String {
+    let mut chars = raw.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
+fn current_time_tag() -> String {
+    use chrono::Datelike;
+    let now = chrono::Local::now();
+    let weekday = match now.weekday() {
+        chrono::Weekday::Mon => "星期一",
+        chrono::Weekday::Tue => "星期二",
+        chrono::Weekday::Wed => "星期三",
+        chrono::Weekday::Thu => "星期四",
+        chrono::Weekday::Fri => "星期五",
+        chrono::Weekday::Sat => "星期六",
+        chrono::Weekday::Sun => "星期日",
+    };
+    format!(
+        "[当前本地时间：{}（{}，UTC{}）]",
+        now.format("%Y-%m-%d %H:%M"),
+        weekday,
+        now.format("%:z"),
+    )
+}
+
+fn autonomy_code(level: AutonomyLevel) -> &'static str {
+    match level {
+        AutonomyLevel::ReplyOnly => "reply_only",
+        AutonomyLevel::LowRiskTools => "low_risk_tools",
+        AutonomyLevel::ApprovedTools => "approved_tools",
+        AutonomyLevel::AdminApproved => "admin_approved",
+    }
+}
+
+fn tool_status_code(status: ToolExecutionStatus) -> &'static str {
+    match status {
+        ToolExecutionStatus::Started => "started",
+        ToolExecutionStatus::Succeeded => "succeeded",
+        ToolExecutionStatus::Failed => "failed",
+        ToolExecutionStatus::Timeout => "timeout",
+        ToolExecutionStatus::Rejected => "rejected",
+        ToolExecutionStatus::PendingApproval => "pending_approval",
+    }
 }
 fn history_session(run: &AgentRunRecord, state: &Checkpoint) -> String {
     if run.parent_id.is_some() {
@@ -1777,9 +2097,16 @@ fn effective_run_autonomy(
             AutonomyLevel::ReplyOnly
         }
     } else {
-        child_scope
+        let base = child_scope
             .map(|scope| scope.autonomy.min(cfg.agent_autonomy_level()))
-            .unwrap_or_else(|| cfg.agent_autonomy_level())
+            .unwrap_or_else(|| cfg.agent_autonomy_level());
+        match ctx.persona.as_ref().map(|persona| persona.capability_tier) {
+            Some(crate::persona::PersonaCapabilityTier::ChatOnly) => AutonomyLevel::ReplyOnly,
+            Some(crate::persona::PersonaCapabilityTier::LowRisk) => {
+                base.min(AutonomyLevel::LowRiskTools)
+            }
+            Some(crate::persona::PersonaCapabilityTier::FollowGlobal) | None => base,
+        }
     }
 }
 

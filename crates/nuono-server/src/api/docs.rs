@@ -26,6 +26,16 @@ pub(super) struct PersonaAssetUpload {
     revision: i64,
 }
 
+/// 角色专属表情包上传表单，包含图片/GIF 文件、情绪标签与角色版本号（revision）。
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)]
+pub(super) struct PersonaStickerUpload {
+    #[schema(value_type = String, format = Binary)]
+    file: Vec<u8>,
+    label: String,
+    revision: i64,
+}
+
 pub(super) fn configure(mut doc: OpenApi) -> OpenApi {
     doc.info = Info::new("Nuono API", env!("CARGO_PKG_VERSION"));
     doc.info.description = Some(

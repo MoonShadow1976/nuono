@@ -108,6 +108,51 @@ pub(crate) fn responses_usage(value: &Value) -> ReportedUsage {
         reasoning_output_tokens: count(&usage["output_tokens_details"]["reasoning_tokens"]),
     }
 }
+pub(crate) fn anthropic_usage(usage: &Value) -> ReportedUsage {
+    let base_input = count(&usage["input_tokens"]);
+    let cache_creation = count(&usage["cache_creation_input_tokens"]);
+    let cache_read = count(&usage["cache_read_input_tokens"]);
+    let input_tokens = base_input.map(|base| {
+        base.saturating_add(cache_creation.unwrap_or(0))
+            .saturating_add(cache_read.unwrap_or(0))
+    });
+    let output_tokens = count(&usage["output_tokens"]);
+    let total_tokens = match (input_tokens, output_tokens) {
+        (Some(input), Some(output)) => Some(input.saturating_add(output)),
+        _ => None,
+    };
+    ReportedUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens,
+        cached_input_tokens: cache_read,
+        reasoning_output_tokens: None,
+    }
+}
+pub(crate) fn gemini_usage(value: &Value) -> ReportedUsage {
+    let usage = &value["usageMetadata"];
+    let input_tokens = count(&usage["promptTokenCount"]);
+    let candidates = count(&usage["candidatesTokenCount"]);
+    let thoughts = count(&usage["thoughtsTokenCount"]);
+    let output_tokens = match (candidates, thoughts) {
+        (Some(cand), Some(thought)) => Some(cand.saturating_add(thought)),
+        (Some(cand), None) => Some(cand),
+        (None, Some(thought)) => Some(thought),
+        (None, None) => None,
+    };
+    let total_tokens =
+        count(&usage["totalTokenCount"]).or_else(|| match (input_tokens, output_tokens) {
+            (Some(input), Some(output)) => Some(input.saturating_add(output)),
+            _ => None,
+        });
+    ReportedUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens,
+        cached_input_tokens: count(&usage["cachedContentTokenCount"]),
+        reasoning_output_tokens: thoughts,
+    }
+}
 pub(crate) fn embedding_usage(value: &Value) -> ReportedUsage {
     let usage = &value["usage"];
     ReportedUsage {

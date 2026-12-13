@@ -149,8 +149,8 @@ where
     E: StageExecutor<C> + ?Sized,
 {
     let before = ctx.processing_state();
-    // 消息走完整管线；通知事件绕过等待会话、核心指令、触发器与 Agent，仅经 Filter -> PluginHost -> EventPublish；
-    // 其余未开放派发的事件保持原样不进入业务插件。
+    // 消息走完整管线；通知事件绕过等待会话、核心指令与触发器，经 Filter -> PluginHost -> AgentRuntime -> EventPublish；
+    // AgentRuntime 仅响应指向机器人的戳一戳通知（且需绑定角色开启戳一戳回应），其余通知直接透传。
     let executed = if before.is_message {
         stage == RuntimeEventStage::WaitSession || !before.consumed
     } else if before.is_notice {
@@ -159,6 +159,7 @@ where
                 stage,
                 RuntimeEventStage::Filter
                     | RuntimeEventStage::PluginHost
+                    | RuntimeEventStage::AgentRuntime
                     | RuntimeEventStage::EventPublish
             )
     } else {

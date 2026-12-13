@@ -1,5 +1,6 @@
 #![doc = include_str!("example.md")]
 
+pub(crate) mod image_inline;
 pub mod llm_provider;
 pub(crate) mod memory_embeddings;
 #[path = "usage.rs"]

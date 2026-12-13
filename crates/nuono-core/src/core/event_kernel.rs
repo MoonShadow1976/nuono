@@ -224,6 +224,8 @@ pub struct RuntimeEventContext<'a> {
     /// 当前会话被部署级服务准入策略拒绝，但消息命中了 `PluginRole::Service` 服务插件显式前缀，
     /// 仅允许该服务插件执行自助管理指令（如申请激活、查询状态），其他阶段与普通插件一律屏蔽。
     pub service_only: bool,
+    /// 是否在 AI 自动回复时引用原消息（QQ 官机因平台协议限制始终保留关联）。
+    pub quote_reply: bool,
     /// 本消息累计的回复发送尝试与成功次数，不参与消费语义。
     pub reply_attempts: std::sync::atomic::AtomicUsize,
     pub reply_ok: std::sync::atomic::AtomicUsize,
@@ -248,6 +250,7 @@ impl RuntimeEventContext<'_> {
             is_message: true,
             is_notice: false,
             service_only: false,
+            quote_reply: self.quote_reply,
             reply_attempts: std::sync::atomic::AtomicUsize::new(0),
             reply_ok: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -263,14 +266,28 @@ impl RuntimeEventContext<'_> {
         ok
     }
 
+    fn should_quote_reply(&self, stage: &str) -> bool {
+        let is_qq_official = self
+            .domain_event
+            .as_ref()
+            .is_some_and(|event| event.bot.platform() == &crate::domain::Platform::QqOfficial);
+        is_qq_official || !matches!(stage, "AgentRuntime" | "Assistant") || self.quote_reply
+    }
+
     pub(crate) async fn send_reply_text(&self, text: String, stage: &str) -> bool {
-        self.send_text(self.build_text_reply_action(text).to_string(), stage)
-            .await
+        let quote = self.should_quote_reply(stage);
+        self.send_text(
+            self.build_text_reply_action_with_quote(text, quote)
+                .to_string(),
+            stage,
+        )
+        .await
     }
 
     pub(crate) async fn send_reply_image(&self, bytes: &[u8], stage: &str) -> bool {
         use base64::Engine;
-        let mut action = self.build_text_reply_action(String::new());
+        let quote = self.should_quote_reply(stage);
+        let mut action = self.build_text_reply_action_with_quote(String::new(), quote);
         action["params"]["message"] = serde_json::json!([{
             "type": "image",
             "data": {"file": format!("base64://{}", base64::engine::general_purpose::STANDARD.encode(bytes))}
@@ -340,6 +357,10 @@ impl RuntimeEventContext<'_> {
     }
 
     fn build_text_reply_action(&self, text: String) -> serde_json::Value {
+        self.build_text_reply_action_with_quote(text, true)
+    }
+
+    fn build_text_reply_action_with_quote(&self, text: String, quote: bool) -> serde_json::Value {
         let message_type = self
             .event
             .get("message_type")
@@ -359,11 +380,11 @@ impl RuntimeEventContext<'_> {
             })
         };
         if let Some(params_object) = params.as_object_mut() {
-            Self::copy_reply_context_fields(&self.event, params_object, true);
+            Self::copy_reply_context_fields(&self.event, params_object, quote);
         }
         serde_json::json!({
             "action": "send_msg",
-            "reply_current": true,
+            "reply_current": quote,
             "params": params,
         })
     }
@@ -742,16 +763,22 @@ impl EventKernel {
                     actor: native.actor.clone(),
                 },
             };
+            let quote = self.config.snapshot().await.ai.quote_reply
+                || native.bot.platform() == &crate::domain::Platform::QqOfficial;
             let action = OutboundAction::SendMessage {
                 target,
                 segments: vec![MessageSegment::Text {
                     text: reply.content.clone(),
                 }],
-                reply_to: reply
-                    .context
-                    .message_id
-                    .as_deref()
-                    .and_then(|id| crate::domain::NativeId::new(id).ok()),
+                reply_to: quote
+                    .then(|| {
+                        reply
+                            .context
+                            .message_id
+                            .as_deref()
+                            .and_then(|id| crate::domain::NativeId::new(id).ok())
+                    })
+                    .flatten(),
             };
             self.action_router()
                 .notify_typed(
@@ -882,6 +909,7 @@ impl EventKernel {
             is_message,
             is_notice,
             service_only: false,
+            quote_reply: true,
             reply_attempts: std::sync::atomic::AtomicUsize::new(0),
             reply_ok: std::sync::atomic::AtomicUsize::new(0),
         };
@@ -1016,6 +1044,7 @@ impl EventKernel {
             is_message,
             is_notice,
             service_only: false,
+            quote_reply: true,
             reply_attempts: std::sync::atomic::AtomicUsize::new(0),
             reply_ok: std::sync::atomic::AtomicUsize::new(0),
         };
@@ -1080,6 +1109,7 @@ impl EventKernel {
             is_message,
             is_notice,
             service_only: false,
+            quote_reply: true,
             reply_attempts: std::sync::atomic::AtomicUsize::new(0),
             reply_ok: std::sync::atomic::AtomicUsize::new(0),
         };
@@ -1096,6 +1126,7 @@ impl EventKernel {
                 is_message: ctx.is_message,
             };
         }
+        ctx.quote_reply = self.config.snapshot().await.ai.quote_reply;
         if ctx
             .event
             .get("post_type")
@@ -1831,6 +1862,7 @@ mod tests {
             is_message: true,
             is_notice: false,
             service_only: false,
+            quote_reply: true,
             reply_attempts: std::sync::atomic::AtomicUsize::new(0),
             reply_ok: std::sync::atomic::AtomicUsize::new(0),
         };

@@ -480,6 +480,7 @@ impl AiService for Model {
             id: "reply".into(),
             model: "test".into(),
             content: if tool_calls.is_empty() { "done" } else { "" }.into(),
+            reasoning: None,
             usage: UsageInfo {
                 prompt_tokens: 1,
                 completion_tokens: 1,

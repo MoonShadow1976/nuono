@@ -1,7 +1,8 @@
 //! AI 角色卡（Persona）存储层适配器：向应用层暴露无底层 ORM 依赖的角色卡与群绑定接口。
 use crate::Database;
 use nuono_app::persona::{
-    PersonaAssetKind, PersonaBinding, PersonaBindingKey, PersonaInput, PersonaRecord, PersonaStore,
+    PersonaAssetKind, PersonaBinding, PersonaBindingKey, PersonaInput, PersonaRecord,
+    PersonaSticker, PersonaStore,
 };
 use nuono_error::Result;
 
@@ -36,6 +37,22 @@ impl PersonaStore for Database {
     ) -> Result<PersonaRecord> {
         Database::set_persona_asset(self, id, kind, filename, expected_revision).await
     }
+    async fn add_persona_sticker(
+        &self,
+        id: &str,
+        sticker: PersonaSticker,
+        expected_revision: i64,
+    ) -> Result<PersonaRecord> {
+        Database::add_persona_sticker(self, id, sticker, expected_revision).await
+    }
+    async fn remove_persona_sticker(
+        &self,
+        id: &str,
+        sticker_id: &str,
+        expected_revision: i64,
+    ) -> Result<PersonaRecord> {
+        Database::remove_persona_sticker(self, id, sticker_id, expected_revision).await
+    }
     async fn list_ai_persona_bindings(&self) -> Result<Vec<PersonaBinding>> {
         Database::list_ai_persona_bindings(self).await
     }
@@ -47,5 +64,8 @@ impl PersonaStore for Database {
     }
     async fn resolve_ai_persona(&self, key: &PersonaBindingKey) -> Result<Option<PersonaRecord>> {
         Database::resolve_ai_persona(self, key).await
+    }
+    async fn resolve_default_ai_persona(&self, is_group: bool) -> Result<Option<PersonaRecord>> {
+        Database::resolve_default_ai_persona(self, is_group).await
     }
 }

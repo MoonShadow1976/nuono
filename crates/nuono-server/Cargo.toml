@@ -60,7 +60,7 @@ toml = { workspace = true }
 
 # 常用工具
 dashmap = { workspace = true }
-image = { workspace = true }
+nuono-canvas = { workspace = true }
 ipnet = { workspace = true }
 if-addrs = { workspace = true }
 uuid = { workspace = true }

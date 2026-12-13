@@ -191,9 +191,19 @@ impl AiModelRecord {
 
     /// 判断模型是否满足指定能力槽位的就绪条件。
     pub fn ready_for(&self, capability: ModelCapability) -> bool {
+        let protocol_supported = match capability {
+            ModelCapability::Embedding => matches!(
+                self.protocol.as_str(),
+                "openai_compatible" | "responses" | "gemini"
+            ),
+            _ => matches!(
+                self.protocol.as_str(),
+                "openai_compatible" | "responses" | "anthropic" | "gemini"
+            ),
+        };
         self.is_effective_enabled()
             && self.capability == capability
-            && matches!(self.protocol.as_str(), "openai_compatible" | "responses")
+            && protocol_supported
             && self
                 .api_key
                 .as_deref()

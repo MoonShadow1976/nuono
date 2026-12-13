@@ -7,7 +7,10 @@ use axum::{
     http::{StatusCode, header},
     response::Response,
 };
-use nuono_app::persona::{PersonaAssetKind, validate_asset_filename, validate_persona_id};
+use nuono_app::persona::{
+    MAX_PERSONA_STICKERS, PersonaAssetKind, PersonaSticker, validate_asset_filename,
+    validate_persona_id, validate_sticker_label,
+};
 use serde::Deserialize;
 use std::path::PathBuf;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -17,7 +20,8 @@ use crate::{AppState, api::ApiResponse, middleware::CallerIdentity};
 
 pub(super) use crate::api::role_media::MAX_REQUEST_BYTES;
 use crate::api::role_media::{
-    MAX_AUDIO_BYTES, audio_extension, content_type, normalize_image, read_upload, write_file,
+    MAX_AUDIO_BYTES, audio_extension, content_type, normalize_image, normalize_sticker_image,
+    read_sticker_upload, read_upload, write_file,
 };
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -27,7 +31,10 @@ struct AssetQuery {
 }
 
 pub(super) fn router() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new().routes(routes!(get_asset, upload_asset, remove_asset))
+    OpenApiRouter::new()
+        .routes(routes!(get_asset, upload_asset, remove_asset))
+        .routes(routes!(upload_sticker))
+        .routes(routes!(get_sticker, remove_sticker))
 }
 
 fn kind(value: &str) -> Result<PersonaAssetKind, HttpError> {
@@ -61,6 +68,7 @@ async fn get_asset(
             PersonaAssetKind::Avatar => record.avatar_filename,
             PersonaAssetKind::Portrait => record.portrait_filename,
             PersonaAssetKind::ReferenceAudio => record.reference_audio_filename,
+            PersonaAssetKind::Sticker => None,
         }
         .ok_or_else(|| HttpError(StatusCode::NOT_FOUND, "角色尚未上传此素材".into()))?
     };
@@ -182,6 +190,150 @@ async fn remove_asset(
         state
             .db
             .set_persona_asset(&id, kind, None, body.revision)
+            .await?
+            .into(),
+    ))
+}
+
+#[utoipa::path(get, operation_id = "get_persona_sticker", path = "/personas/{id}/stickers/{sticker_id}", tag = "personas", params(("id" = String, Path), ("sticker_id" = String, Path), AssetQuery), responses((status = 200, description = "经认证读取的角色专属表情包图片", body = Vec<u8>)))]
+async fn get_sticker(
+    State(state): State<AppState>,
+    caller: Option<Extension<CallerIdentity>>,
+    Path((id, sticker_id)): Path<(String, String)>,
+    Query(query): Query<AssetQuery>,
+) -> Result<Response, HttpError> {
+    authorize_request(&state, caller.as_ref().map(|caller| &caller.0)).await?;
+    validate_persona_id(&sticker_id)?;
+    let versioned = query.v.is_some();
+    let filename = if let Some(filename) = query.v {
+        filename
+    } else {
+        let record = load_persona(&state, &id).await?;
+        record
+            .stickers
+            .into_iter()
+            .find(|item| item.id == sticker_id)
+            .map(|item| item.filename)
+            .ok_or_else(|| HttpError(StatusCode::NOT_FOUND, "表情包不存在".into()))?
+    };
+    validate_asset_filename(PersonaAssetKind::Sticker, &filename)?;
+    let path = directory(&state, &id).await?.join(&filename);
+    let metadata = tokio::fs::symlink_metadata(&path)
+        .await
+        .map_err(|_| HttpError(StatusCode::NOT_FOUND, "表情包文件不存在".into()))?;
+    if !metadata.is_file() || metadata.len() > MAX_AUDIO_BYTES as u64 {
+        return Err(HttpError(StatusCode::NOT_FOUND, "表情包文件无效".into()));
+    }
+    let content_type = content_type(&filename)
+        .ok_or_else(|| HttpError(StatusCode::BAD_REQUEST, "表情包格式不支持".into()))?;
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|_| HttpError(StatusCode::INTERNAL_SERVER_ERROR, "读取表情包失败".into()))?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .header(
+            header::CACHE_CONTROL,
+            if versioned {
+                "private, max-age=31536000, immutable"
+            } else {
+                "private, no-cache"
+            },
+        )
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Body::from(bytes))
+        .map_err(|_| HttpError(StatusCode::INTERNAL_SERVER_ERROR, "读取表情包失败".into()))
+}
+
+#[utoipa::path(post, operation_id = "upload_persona_sticker", path = "/personas/{id}/stickers", tag = "personas", params(("id" = String, Path)), request_body(content = crate::api::docs::PersonaStickerUpload, content_type = "multipart/form-data"), responses((status = 200, body = ApiResponse<PersonaResponse>)))]
+async fn upload_sticker(
+    State(state): State<AppState>,
+    caller: Option<Extension<CallerIdentity>>,
+    Path(id): Path<String>,
+    crate::api::input::ApiMultipart(multipart): crate::api::input::ApiMultipart,
+) -> Result<crate::api::ApiReply<PersonaResponse>, HttpError> {
+    authorize_request(&state, caller.as_ref().map(|caller| &caller.0)).await?;
+    let uploads = state.asset_uploads.clone();
+    let lease = uploads.admit()?;
+    let (bytes, mime, raw_label, supplied_revision) =
+        lease.read(read_sticker_upload(multipart)).await??;
+    let label = validate_sticker_label(&raw_label)?;
+    uploads
+        .run(lease, move |lease| async move {
+            let (bytes, extension) = lease
+                .blocking(move || normalize_sticker_image(&bytes, &mime))
+                .await??;
+            let _guard = state.identity_assets_lock.lock().await;
+            let record = load_persona(&state, &id).await?;
+            if supplied_revision != record.revision {
+                return Err(HttpError(
+                    StatusCode::CONFLICT,
+                    "角色已修改，请刷新后再上传".into(),
+                ));
+            }
+            if record.stickers.len() >= MAX_PERSONA_STICKERS {
+                return Err(HttpError(
+                    StatusCode::BAD_REQUEST,
+                    format!("每个角色最多上传 {MAX_PERSONA_STICKERS} 张表情包"),
+                ));
+            }
+            let directory = directory(&state, &id).await?;
+            tokio::fs::create_dir_all(&directory).await.map_err(|_| {
+                HttpError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "创建角色素材目录失败".into(),
+                )
+            })?;
+            let directory = directory_checked(&state, &id).await?;
+            let sticker_id = uuid::Uuid::new_v4().to_string();
+            let filename = format!("{sticker_id}.{extension}");
+            let temporary = directory.join(format!("{sticker_id}.tmp"));
+            let final_path = directory.join(&filename);
+            if let Err(error) = write_file(&temporary, &bytes).await {
+                let _ = tokio::fs::remove_file(&temporary).await;
+                return Err(error);
+            }
+            if tokio::fs::rename(&temporary, &final_path).await.is_err() {
+                let _ = tokio::fs::remove_file(&temporary).await;
+                return Err(HttpError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "保存表情包文件失败".into(),
+                ));
+            }
+            let sticker = PersonaSticker {
+                id: sticker_id,
+                label,
+                filename,
+            };
+            match state
+                .db
+                .add_persona_sticker(&id, sticker, supplied_revision)
+                .await
+            {
+                Ok(record) => Ok(ApiResponse::ok(record.into())),
+                Err(error) => {
+                    let _ = tokio::fs::remove_file(&final_path).await;
+                    Err(error.into())
+                }
+            }
+        })
+        .await?
+}
+
+#[utoipa::path(delete, operation_id = "remove_persona_sticker", path = "/personas/{id}/stickers/{sticker_id}", tag = "personas", params(("id" = String, Path), ("sticker_id" = String, Path)), request_body = RevisionRequest, responses((status = 200, body = ApiResponse<PersonaResponse>)))]
+async fn remove_sticker(
+    State(state): State<AppState>,
+    caller: Option<Extension<CallerIdentity>>,
+    Path((id, sticker_id)): Path<(String, String)>,
+    Json(body): Json<RevisionRequest>,
+) -> Result<crate::api::ApiReply<PersonaResponse>, HttpError> {
+    authorize_request(&state, caller.as_ref().map(|caller| &caller.0)).await?;
+    let _guard = state.identity_assets_lock.lock().await;
+    Ok(ApiResponse::ok(
+        state
+            .db
+            .remove_persona_sticker(&id, &sticker_id, body.revision)
             .await?
             .into(),
     ))

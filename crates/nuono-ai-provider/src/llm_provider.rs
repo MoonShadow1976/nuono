@@ -1,3 +1,5 @@
+mod anthropic;
+mod gemini;
 #[cfg(test)]
 mod http_tests;
 mod responses;
@@ -24,6 +26,8 @@ use nuono_ai::{
 pub enum ProviderType {
     OpenAiCompatible,
     Responses,
+    Anthropic,
+    Gemini,
 }
 
 impl ProviderType {
@@ -31,6 +35,8 @@ impl ProviderType {
         match self {
             ProviderType::OpenAiCompatible => "openai_compatible",
             ProviderType::Responses => "responses",
+            ProviderType::Anthropic => "anthropic",
+            ProviderType::Gemini => "gemini",
         }
     }
 }
@@ -44,6 +50,8 @@ impl std::fmt::Display for ProviderType {
 pub fn parse_provider_type(s: &str) -> ProviderType {
     match s {
         "responses" => ProviderType::Responses,
+        "anthropic" => ProviderType::Anthropic,
+        "gemini" => ProviderType::Gemini,
         _ => ProviderType::OpenAiCompatible,
     }
 }
@@ -293,8 +301,11 @@ impl OpenAiCompatibleProvider {
 #[async_trait]
 impl AiService for OpenAiCompatibleProvider {
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse, AiError> {
-        if self.provider_type == ProviderType::Responses {
-            return self.responses_chat(request).await;
+        match self.provider_type {
+            ProviderType::Responses => return self.responses_chat(request).await,
+            ProviderType::Anthropic => return self.anthropic_chat(request).await,
+            ProviderType::Gemini => return self.gemini_chat(request).await,
+            ProviderType::OpenAiCompatible => {}
         }
         let aliases = tool_aliases(&request)?;
         let model_name = request
@@ -336,11 +347,20 @@ impl AiService for OpenAiCompatibleProvider {
                     call.name = name.clone();
                 }
             }
+            let reasoning = choice
+                .message
+                .reasoning_content
+                .as_deref()
+                .or(choice.message.reasoning.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             Ok(ChatResponse {
                 continuation: Vec::new(),
                 id: parsed.id.unwrap_or_default(),
                 model: parsed.model.unwrap_or(model_name),
                 content: choice.message.content.clone().unwrap_or_default(),
+                reasoning,
                 usage: parsed.usage.unwrap_or_default().into(),
                 finish_reason: choice.finish_reason.clone(),
                 tool_calls,
@@ -359,8 +379,11 @@ impl AiService for OpenAiCompatibleProvider {
         &self,
         request: ChatRequest,
     ) -> Result<tokio::sync::mpsc::Receiver<Result<ChatStreamChunk, AiError>>, AiError> {
-        if self.provider_type == ProviderType::Responses {
-            return self.responses_stream(request).await;
+        match self.provider_type {
+            ProviderType::Responses => return self.responses_stream(request).await,
+            ProviderType::Anthropic => return self.anthropic_stream(request).await,
+            ProviderType::Gemini => return self.gemini_stream(request).await,
+            ProviderType::OpenAiCompatible => {}
         }
         let aliases = tool_aliases(&request)?;
         let model_name = request
@@ -765,15 +788,40 @@ fn provider_error(status: u16, body: &str) -> AiError {
     let message = serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|value| {
-            value
-                .get("error")
-                .and_then(|error| {
-                    error
-                        .get("message")
-                        .and_then(|m| m.as_str())
-                        .or_else(|| error.as_str())
-                })
-                .map(ToOwned::to_owned)
+            let error = value.get("error")?;
+            let base = error
+                .get("message")
+                .and_then(|m| m.as_str())
+                .or_else(|| error.as_str())?
+                .trim();
+            if base.is_empty() {
+                return None;
+            }
+            // OpenRouter 等聚合网关常把真实上游原因放在 error.metadata.raw 里，这里一并透出便于排查。
+            let raw = error
+                .get("metadata")
+                .and_then(|meta| meta.get("raw"))
+                .and_then(|raw| raw.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let provider = error
+                .get("metadata")
+                .and_then(|meta| meta.get("provider_name"))
+                .and_then(|name| name.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (provider, raw) {
+                (Some(p), Some(r)) => {
+                    let detail: String = r.chars().take(400).collect();
+                    Some(format!("{base} ({p}: {detail})"))
+                }
+                (None, Some(r)) => {
+                    let detail: String = r.chars().take(400).collect();
+                    Some(format!("{base}: {detail}"))
+                }
+                (Some(p), None) => Some(format!("{base} ({p})")),
+                (None, None) => Some(base.to_owned()),
+            }
         })
         .unwrap_or_else(|| body.to_string());
 
@@ -826,10 +874,17 @@ fn parse_stream_chunk(
             }
         })
         .collect();
+    let delta_reasoning = choice
+        .delta
+        .reasoning_content
+        .clone()
+        .or_else(|| choice.delta.reasoning.clone())
+        .unwrap_or_default();
     Ok(Some(ChatStreamChunk {
         id: parsed.id.unwrap_or_default(),
         model: parsed.model.unwrap_or_else(|| fallback_model.to_string()),
         delta_content: choice.delta.content.clone().unwrap_or_default(),
+        delta_reasoning,
         finish_reason: choice.finish_reason.clone(),
         tool_call_deltas,
     }))
@@ -852,6 +907,10 @@ struct ChatCompletionChoice {
 #[derive(Debug, Deserialize)]
 struct ChatCompletionMessage {
     content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
     tool_calls: Option<Vec<OpenAiToolCall>>,
 }
 
@@ -936,6 +995,10 @@ struct ChatCompletionStreamChoice {
 #[derive(Debug, Deserialize)]
 struct ChatCompletionDelta {
     content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
     #[serde(default)]
     tool_calls: Vec<OpenAiStreamToolCallDelta>,
 }
@@ -1495,5 +1558,17 @@ mod tests {
             tool_chunk.tool_call_deltas[0].arguments_delta,
             r#"{"query":"nuono"}"#
         );
+    }
+
+    #[test]
+    fn provider_error_surfaces_upstream_metadata_raw() {
+        let err = provider_error(
+            400,
+            r#"{"error":{"message":"Provider returned error","metadata":{"provider_name":"DeepInfra","raw":"Failed to download image"}}}"#,
+        );
+        let text = err.to_string();
+        assert!(text.contains("HTTP 400"), "{text}");
+        assert!(text.contains("DeepInfra"), "{text}");
+        assert!(text.contains("Failed to download image"), "{text}");
     }
 }

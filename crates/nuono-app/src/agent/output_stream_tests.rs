@@ -19,6 +19,7 @@ impl AiService for StreamProvider {
             id: "buffered".into(),
             model: "test".into(),
             content: "buffered".into(),
+            reasoning: None,
             usage: UsageInfo {
                 prompt_tokens: 1,
                 completion_tokens: 1,
@@ -63,6 +64,7 @@ fn chunk(text: &str, finished: bool) -> std::result::Result<ChatStreamChunk, AiE
         id: "stream".into(),
         model: "test".into(),
         delta_content: text.into(),
+        delta_reasoning: String::new(),
         finish_reason: finished.then(|| "stop".into()),
         tool_call_deltas: Vec::new(),
     })
@@ -281,6 +283,7 @@ async fn web_assistant_streams_with_web_search_tool_and_reports_active_tools() {
                     id: "r0".into(),
                     model: "test".into(),
                     delta_content: String::new(),
+                    delta_reasoning: String::new(),
                     finish_reason: Some("tool_calls".into()),
                     tool_call_deltas: vec![crate::ai::ChatStreamToolCallDelta {
                         index: 0,
@@ -295,6 +298,7 @@ async fn web_assistant_streams_with_web_search_tool_and_reports_active_tools() {
                     id: "r1".into(),
                     model: "test".into(),
                     delta_content: "已检索到".into(),
+                    delta_reasoning: String::new(),
                     finish_reason: None,
                     tool_call_deltas: Vec::new(),
                 }))
@@ -303,6 +307,7 @@ async fn web_assistant_streams_with_web_search_tool_and_reports_active_tools() {
                     id: "r1".into(),
                     model: "test".into(),
                     delta_content: " Nuono 实时新闻".into(),
+                    delta_reasoning: String::new(),
                     finish_reason: Some("stop".into()),
                     tool_call_deltas: Vec::new(),
                 }))

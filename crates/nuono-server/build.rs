@@ -37,6 +37,7 @@ fn main() {
                 "crates/nuono-core/src",
                 "crates/nuono-storage/src",
                 "crates/nuono-plugin/src",
+                "crates/nuono-canvas/src",
                 "crates/nuono-tooling/src"
             ]
         )

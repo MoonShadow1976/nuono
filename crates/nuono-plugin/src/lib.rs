@@ -196,10 +196,10 @@ pub use crate::web::{
 };
 pub use anyhow::anyhow;
 pub use async_trait::async_trait;
-/// 开启 `image` feature 时重导出 `image` crate，便于插件与 [`image_output::encode`] 共享同一套 `DynamicImage` 类型。
-#[cfg(feature = "image")]
-pub use image;
 pub use nuono_app::media::{FileSendResponse, NativeFileSendRequest, UserAvatarRequest};
+/// 开启 `image` feature 时重导出 `nuono_canvas`，便于插件与 [`image_output::encode`] 共享同一套 [`nuono_canvas::Image`] 类型。
+#[cfg(feature = "image")]
+pub use nuono_canvas;
 pub use nuono_domain::NoticeKind;
 pub use nuono_error::{NuonoError, Result as NuonoResult};
 pub use nuono_plugin_macros::ConfigSchema;

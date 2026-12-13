@@ -22,7 +22,36 @@ pub fn endpoint(base: &str) -> Result<reqwest::Url, AiError> {
     } else {
         format!("{base}/embeddings")
     };
-    let url = reqwest::Url::parse(&path).map_err(|_| invalid())?;
+    validate_endpoint_url(&path)
+}
+
+/// 按接口协议构造向量化请求地址；Anthropic 原生协议不提供向量嵌入接口。
+pub fn endpoint_for_protocol(
+    base: &str,
+    protocol: &str,
+    model: &str,
+) -> Result<reqwest::Url, AiError> {
+    match protocol {
+        "gemini" => {
+            let base = base.trim().trim_end_matches('/');
+            let base = base.strip_suffix("/openai").unwrap_or(base);
+            let clean_model = model.trim().strip_prefix("models/").unwrap_or(model.trim());
+            if clean_model.is_empty()
+                || clean_model.contains('/')
+                || clean_model.contains('?')
+                || clean_model.contains('#')
+            {
+                return Err(invalid());
+            }
+            validate_endpoint_url(&format!("{base}/models/{clean_model}:batchEmbedContents"))
+        }
+        "openai_compatible" | "responses" => endpoint(base),
+        _ => Err(invalid()),
+    }
+}
+
+fn validate_endpoint_url(path: &str) -> Result<reqwest::Url, AiError> {
+    let url = reqwest::Url::parse(path).map_err(|_| invalid())?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.has_host()
         || !url.username().is_empty()
@@ -56,18 +85,66 @@ pub async fn embed_with_usage(
     input: &[String],
     tracking: Option<crate::usage::UsageTracking>,
 ) -> Result<Vec<Vec<f32>>, AiError> {
-    let url = endpoint(base)?;
+    embed_for_protocol_with_usage(
+        client,
+        base,
+        "openai_compatible",
+        model,
+        api_key,
+        input,
+        tracking,
+    )
+    .await
+}
+
+/// 按接口协议执行向量化请求（支持 OpenAI 兼容与 Google Gemini 原生协议），并记录 token 用量。
+pub async fn embed_for_protocol_with_usage(
+    client: &reqwest::Client,
+    base: &str,
+    protocol: &str,
+    model: &str,
+    api_key: &str,
+    input: &[String],
+    tracking: Option<crate::usage::UsageTracking>,
+) -> Result<Vec<Vec<f32>>, AiError> {
+    if protocol == "anthropic" {
+        return Err(AiError::RequestFailed(
+            "Anthropic 原生协议不提供向量嵌入接口，请改用 OpenAI 兼容或 Gemini 渠道".into(),
+        ));
+    }
+    let url = endpoint_for_protocol(base, protocol, model)?;
     let mut attempt =
         crate::usage::Attempt::new(tracking, model, nuono_ai::usage::UsageOperation::Embedding);
     let result = async {
-        let mut response = client
-            .post(url)
-            .bearer_auth(api_key)
-            .json(&json!({"model":model,"input":input,"encoding_format":"float"}))
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-            .map_err(|_| invalid())?;
+        let mut response = if protocol == "gemini" {
+            let clean_model = model.trim().strip_prefix("models/").unwrap_or(model.trim());
+            let requests: Vec<Value> = input
+                .iter()
+                .map(|text| {
+                    json!({
+                        "model": format!("models/{clean_model}"),
+                        "content": {"parts": [{"text": text}]},
+                    })
+                })
+                .collect();
+            client
+                .post(url)
+                .header("x-goog-api-key", api_key)
+                .json(&json!({"requests": requests}))
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await
+                .map_err(|_| invalid())?
+        } else {
+            client
+                .post(url)
+                .bearer_auth(api_key)
+                .json(&json!({"model":model,"input":input,"encoding_format":"float"}))
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await
+                .map_err(|_| invalid())?
+        };
         if response.status() != reqwest::StatusCode::OK
             || response
                 .content_length()
@@ -83,8 +160,12 @@ pub async fn embed_with_usage(
             bytes.extend_from_slice(&chunk);
         }
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        attempt.report(crate::usage::embedding_usage(&value));
-        response_vectors(value, model, input.len())
+        if protocol == "gemini" {
+            gemini_response_vectors(value, input.len())
+        } else {
+            attempt.report(crate::usage::embedding_usage(&value));
+            response_vectors(value, model, input.len())
+        }
     }
     .await;
     attempt.finish(if result.is_ok() {
@@ -93,6 +174,29 @@ pub async fn embed_with_usage(
         nuono_ai::usage::UsageOutcome::Failed
     });
     result
+}
+
+fn gemini_response_vectors(value: Value, rows: usize) -> Result<Vec<Vec<f32>>, AiError> {
+    let embeddings = value
+        .get("embeddings")
+        .and_then(Value::as_array)
+        .filter(|items| items.len() == rows)
+        .ok_or_else(invalid)?;
+    let mut vectors = Vec::with_capacity(rows);
+    for item in embeddings {
+        let values = item
+            .get("values")
+            .and_then(Value::as_array)
+            .filter(|values| values.len() <= 4096)
+            .ok_or_else(invalid)?;
+        let vector = values
+            .iter()
+            .map(|value| value.as_f64().map(|value| value as f32).ok_or_else(invalid))
+            .collect::<Result<Vec<_>, _>>()?;
+        vectors.push(vector);
+    }
+    nuono_ai::embedding::validate_vectors(&vectors, rows).map_err(|_| invalid())?;
+    Ok(vectors)
 }
 
 fn response_vectors(value: Value, model: &str, rows: usize) -> Result<Vec<Vec<f32>>, AiError> {

@@ -1,5 +1,7 @@
 use super::*;
-use nuono_app::agent::run::{AgentRunSummary, AgentRunView, ChildRunView, RunLimits};
+use nuono_app::agent::run::{
+    AgentRunSummary, AgentRunView, ChildRunView, RunDiagnostics, RunLimits, RunTraceStep,
+};
 
 #[test]
 fn private_run_diagnostics_keep_usage_without_tasks_or_replies() {
@@ -40,6 +42,23 @@ fn private_run_diagnostics_keep_usage_without_tasks_or_replies() {
         approval_id: None,
         reply: Some("private reply".into()),
         limits: RunLimits::default(),
+        diagnostics: Some(RunDiagnostics {
+            model: "private-model".into(),
+            autonomy: "low_risk_tools".into(),
+            available_tools: vec!["web.search".into()],
+        }),
+        trace: vec![RunTraceStep {
+            round: 1,
+            kind: "thinking".into(),
+            model: Some("private-model".into()),
+            tool_name: None,
+            status: Some("ok".into()),
+            input: None,
+            output: Some("private trace output".into()),
+            reasoning: Some("private reasoning".into()),
+            elapsed_ms: Some(12),
+            tokens: Some(7),
+        }],
         children: vec![ChildRunView {
             id: "child-1".into(),
             node_id: Some("private child node".into()),
@@ -58,6 +77,9 @@ fn private_run_diagnostics_keep_usage_without_tasks_or_replies() {
     assert_eq!(value["children"][0]["tokens"], 11);
     assert!(value["task"].as_str().unwrap().is_empty());
     assert!(value["reply"].is_null());
+    assert!(value.get("diagnostics").is_none());
+    assert_eq!(value["trace"].as_array().unwrap().len(), 0);
+    assert!(!value.to_string().contains("private reasoning"));
     assert!(!value.to_string().contains("private child"));
 }
 

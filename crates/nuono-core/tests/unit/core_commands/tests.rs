@@ -149,6 +149,7 @@ impl Fixture {
             is_message: true,
             is_notice: false,
             service_only: false,
+            quote_reply: true,
             reply_attempts: AtomicUsize::new(0),
             reply_ok: AtomicUsize::new(0),
         }
@@ -175,7 +176,7 @@ async fn normalized_text_controls_dispatch_and_reply_keeps_string_identity() {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(source.strip_prefix("base64://").unwrap())
         .unwrap();
-    let image = image::load_from_memory(&bytes).unwrap();
+    let image = nuono_canvas::Image::decode(&bytes).unwrap();
     assert_eq!(image.width(), 1000);
     assert!(image.height() > 1000);
     assert_eq!(replies[0]["params"]["message"][0]["type"], "image");
@@ -635,8 +636,8 @@ async fn status_image_uses_current_jpeg_policy_and_preserves_private_identity() 
         .decode(source.strip_prefix("base64://").unwrap())
         .unwrap();
     assert_eq!(
-        image::guess_format(&bytes).unwrap(),
-        image::ImageFormat::Jpeg
+        nuono_canvas::detect_format(&bytes),
+        Some(nuono_canvas::ImageFormat::Jpeg)
     );
     assert!(ctx.blocked);
     assert_eq!(ctx.reply_ok.load(Ordering::Relaxed), 1);
@@ -873,6 +874,7 @@ async fn chat_bind_and_account_commands_complete_cross_platform_handshake_and_we
             is_message: true,
             is_notice: false,
             service_only: false,
+            quote_reply: true,
             reply_attempts: AtomicUsize::new(0),
             reply_ok: AtomicUsize::new(0),
         }

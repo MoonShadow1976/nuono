@@ -1,0 +1,47 @@
+[package]
+name = "nuono-canvas"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+description = "纯 Rust 高性能二维画布、图像合成与文字排版库"
+readme = "README.md"
+repository.workspace = true
+publish.workspace = true
+keywords = ["canvas", "image", "graphics", "typography", "simd"]
+categories = ["graphics", "multimedia::images", "rendering"]
+
+[features]
+default = ["png", "jpeg", "webp", "gif", "text"]
+png = ["image/png"]
+jpeg = ["image/jpeg"]
+webp = ["image/webp"]
+gif = ["image/gif"]
+text = ["dep:cosmic-text"]
+system-fonts = ["text", "cosmic-text/fontconfig"]
+blur = ["dep:libblur"]
+svg = ["dep:resvg"]
+image-interop = []
+
+[dependencies]
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+fast_image_resize = { version = "6.2", default-features = false, features = ["std", "only_u8x4"] }
+image = { version = "0.25", default-features = false }
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash", "shape-run-cache"], optional = true }
+libblur = { version = "0.24", optional = true }
+resvg = { version = "0.51", default-features = false, optional = true }
+thiserror = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"

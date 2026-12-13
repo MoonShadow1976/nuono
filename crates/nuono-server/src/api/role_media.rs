@@ -5,10 +5,9 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use image::{ImageFormat, imageops::FilterType};
 use nuono_app::persona::PersonaAssetKind;
+use nuono_canvas::{DecodeLimits, FitMode, Image, ImageFormat, ResizeFilter, detect_format};
 use nuono_core::NuonoError;
-use std::io::Cursor;
 use tokio::io::AsyncWriteExt;
 
 pub(super) const MAX_REQUEST_BYTES: usize = 21 * 1024 * 1024;
@@ -109,6 +108,91 @@ pub(super) async fn read_upload(
     Ok((bytes, mime, revision))
 }
 
+pub(super) async fn read_sticker_upload(
+    mut multipart: Multipart,
+) -> Result<(Vec<u8>, String, String, i64), HttpError> {
+    let mut upload = None;
+    let mut label = None;
+    let mut revision = None;
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|error| HttpError(error.status(), "上传表单损坏或超过请求大小限制".into()))?
+    {
+        match field.name() {
+            Some("file") => {
+                if upload.is_some() {
+                    return Err(HttpError(
+                        StatusCode::BAD_REQUEST,
+                        "每次只能上传一个文件".into(),
+                    ));
+                }
+                let mime = field.content_type().unwrap_or_default().to_string();
+                let mut bytes = Vec::new();
+                while let Some(chunk) = field.chunk().await.map_err(|error| {
+                    HttpError(error.status(), "读取上传文件失败或超过请求大小限制".into())
+                })? {
+                    if chunk.len() > MAX_IMAGE_BYTES.saturating_sub(bytes.len()) {
+                        return Err(HttpError(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            format!("表情包不能超过 {} MiB", MAX_IMAGE_BYTES / 1024 / 1024),
+                        ));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                if bytes.is_empty() {
+                    return Err(HttpError(StatusCode::BAD_REQUEST, "上传文件为空".into()));
+                }
+                upload = Some((bytes, mime));
+            }
+            Some("label") => {
+                if label.is_some() {
+                    return Err(HttpError(StatusCode::BAD_REQUEST, "label 不能重复".into()));
+                }
+                let value = field
+                    .text()
+                    .await
+                    .map_err(|error| HttpError(error.status(), "情绪标签无效".into()))?;
+                label = Some(value);
+            }
+            Some("revision") => {
+                if revision.is_some() {
+                    return Err(HttpError(
+                        StatusCode::BAD_REQUEST,
+                        "revision 不能重复".into(),
+                    ));
+                }
+                let value = field
+                    .text()
+                    .await
+                    .map_err(|error| HttpError(error.status(), "revision 无效".into()))?;
+                revision = Some(
+                    value
+                        .parse::<i64>()
+                        .map_err(|_| HttpError(StatusCode::BAD_REQUEST, "revision 无效".into()))?,
+                );
+            }
+            _ => {
+                return Err(HttpError(
+                    StatusCode::BAD_REQUEST,
+                    "上传表单包含未知字段".into(),
+                ));
+            }
+        }
+    }
+    let (bytes, mime) =
+        upload.ok_or_else(|| HttpError(StatusCode::BAD_REQUEST, "上传表单缺少 file".into()))?;
+    let label = label
+        .ok_or_else(|| HttpError(StatusCode::BAD_REQUEST, "上传表情包必须填写情绪标签".into()))?;
+    let revision = revision.filter(|revision| *revision > 0).ok_or_else(|| {
+        HttpError(
+            StatusCode::BAD_REQUEST,
+            "上传表情包必须携带有效 revision".into(),
+        )
+    })?;
+    Ok((bytes, mime, label, revision))
+}
+
 pub(super) async fn write_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), HttpError> {
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
@@ -141,45 +225,100 @@ pub(super) fn normalize_image(
             ));
         }
     };
-    let actual = image::guess_format(bytes)
-        .map_err(|_| HttpError(StatusCode::BAD_REQUEST, "无法识别图片".into()))?;
+    let actual = detect_format(bytes)
+        .ok_or_else(|| HttpError(StatusCode::BAD_REQUEST, "无法识别图片".into()))?;
     if declared != actual {
         return Err(HttpError(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "图片内容与 MIME 类型不符".into(),
         ));
     }
-    let (width, height) = image::ImageReader::with_format(Cursor::new(bytes), actual)
-        .into_dimensions()
-        .map_err(|_| HttpError(StatusCode::BAD_REQUEST, "无法读取图片尺寸".into()))?;
-    if width == 0
-        || height == 0
-        || width > 8192
-        || height > 8192
-        || u64::from(width) * u64::from(height) > 25_000_000
-    {
-        return Err(HttpError(
+    let limits = DecodeLimits::new()
+        .max_bytes(MAX_IMAGE_BYTES)
+        .max_dimensions(8192, 8192)
+        .max_pixels(25_000_000);
+    let info = Image::inspect(bytes, limits).map_err(|err| match err {
+        nuono_canvas::CanvasError::DimensionLimitExceeded { .. }
+        | nuono_canvas::CanvasError::PixelLimitExceeded { .. } => HttpError(
             StatusCode::BAD_REQUEST,
             "图片不能超过 8192 像素单边或 2500 万总像素".into(),
-        ));
-    }
-    let image = image::load_from_memory_with_format(bytes, actual)
+        ),
+        _ => HttpError(StatusCode::BAD_REQUEST, "无法读取图片尺寸".into()),
+    })?;
+    let image = Image::decode_as(bytes, actual, limits)
         .map_err(|_| HttpError(StatusCode::BAD_REQUEST, "图片已损坏".into()))?;
     let normalized = if kind == PersonaAssetKind::Avatar {
-        let side = width.min(height);
         image
-            .crop_imm((width - side) / 2, (height - side) / 2, side, side)
-            .resize_exact(512, 512, FilterType::Lanczos3)
-    } else if width > 2048 || height > 2048 {
-        image.resize(2048, 2048, FilterType::Lanczos3)
+            .resize_fit(512, 512, FitMode::Cover, ResizeFilter::Lanczos3)
+            .map_err(|_| HttpError(StatusCode::INTERNAL_SERVER_ERROR, "图片缩放失败".into()))?
+    } else if info.width > 2048 || info.height > 2048 {
+        image
+            .resize_fit(2048, 2048, FitMode::Contain, ResizeFilter::Lanczos3)
+            .map_err(|_| HttpError(StatusCode::INTERNAL_SERVER_ERROR, "图片缩放失败".into()))?
     } else {
         image
     };
-    let mut output = Vec::new();
     normalized
-        .write_to(&mut Cursor::new(&mut output), ImageFormat::Png)
-        .map_err(|_| HttpError(StatusCode::INTERNAL_SERVER_ERROR, "图片转码失败".into()))?;
-    Ok(output)
+        .encode_png()
+        .map_err(|_| HttpError(StatusCode::INTERNAL_SERVER_ERROR, "图片转码失败".into()))
+}
+
+/// 校验并规整角色表情包：GIF 保留原始动图字节，静态图（PNG/JPEG/WebP）按比例缩放到 512px 以内并转为 PNG。
+pub(super) fn normalize_sticker_image(
+    bytes: &[u8],
+    mime: &str,
+) -> Result<(Vec<u8>, &'static str), HttpError> {
+    let declared = match mime {
+        "image/png" => ImageFormat::Png,
+        "image/jpeg" => ImageFormat::Jpeg,
+        "image/webp" => ImageFormat::WebP,
+        "image/gif" => ImageFormat::Gif,
+        _ => {
+            return Err(HttpError(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "表情包仅支持 PNG、JPEG、WebP 或 GIF".into(),
+            ));
+        }
+    };
+    let actual = detect_format(bytes)
+        .ok_or_else(|| HttpError(StatusCode::BAD_REQUEST, "无法识别表情包图片".into()))?;
+    if declared != actual {
+        return Err(HttpError(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "表情包内容与 MIME 类型不符".into(),
+        ));
+    }
+    let limits = DecodeLimits::new()
+        .max_bytes(MAX_IMAGE_BYTES)
+        .max_dimensions(4096, 4096)
+        .max_pixels(16_000_000);
+    let info = Image::inspect(bytes, limits).map_err(|err| match err {
+        nuono_canvas::CanvasError::DimensionLimitExceeded { .. }
+        | nuono_canvas::CanvasError::PixelLimitExceeded { .. } => HttpError(
+            StatusCode::BAD_REQUEST,
+            "表情包尺寸不能超过 4096 像素单边或 1600 万总像素".into(),
+        ),
+        _ => HttpError(StatusCode::BAD_REQUEST, "无法读取表情包尺寸".into()),
+    })?;
+    if actual == ImageFormat::Gif {
+        // 校验首帧可正常解码，同时保留原始动画字节以维持动图效果。
+        Image::decode_as(bytes, ImageFormat::Gif, limits)
+            .map_err(|_| HttpError(StatusCode::BAD_REQUEST, "GIF 图片已损坏".into()))?;
+        return Ok((bytes.to_vec(), "gif"));
+    }
+    let image = Image::decode_as(bytes, actual, limits)
+        .map_err(|_| HttpError(StatusCode::BAD_REQUEST, "表情包图片已损坏".into()))?;
+    let normalized = if info.width > 512 || info.height > 512 {
+        image
+            .resize_fit(512, 512, FitMode::Contain, ResizeFilter::Lanczos3)
+            .map_err(|_| HttpError(StatusCode::INTERNAL_SERVER_ERROR, "表情包缩放失败".into()))?
+    } else {
+        image
+    };
+    let output = normalized
+        .encode_png()
+        .map_err(|_| HttpError(StatusCode::INTERNAL_SERVER_ERROR, "表情包转码失败".into()))?;
+    Ok((output, "png"))
 }
 
 pub(super) fn content_type(filename: &str) -> Option<&'static str> {
@@ -187,6 +326,7 @@ pub(super) fn content_type(filename: &str) -> Option<&'static str> {
         "png" => Some("image/png"),
         "jpg" | "jpeg" => Some("image/jpeg"),
         "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
         "wav" => Some("audio/wav"),
         "mp3" => Some("audio/mpeg"),
         "ogg" => Some("audio/ogg"),

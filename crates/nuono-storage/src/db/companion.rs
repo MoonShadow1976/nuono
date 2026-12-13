@@ -46,6 +46,12 @@ fn input_model(user_id: i64, id: &str, input: CompanionInput) -> cards::ActiveMo
         enabled: Set(true),
         reference_text: Set(input.reference_text),
         language: Set(input.language),
+        scope: Set("assigned_groups".into()),
+        trigger_keywords: Set("[]".into()),
+        poke_enabled: Set(false),
+        capability_tier: Set("follow_global".into()),
+        reply_length: Set("balanced".into()),
+        stickers: Set("[]".into()),
         revision: Set(1),
         updated_at: Set(crate::clock::store_time(crate::clock::db_now())),
         ..Default::default()
@@ -283,6 +289,11 @@ impl Database {
             PersonaAssetKind::Avatar => model.avatar_filename = Set(filename),
             PersonaAssetKind::Portrait => model.portrait_filename = Set(filename),
             PersonaAssetKind::ReferenceAudio => model.reference_audio_filename = Set(filename),
+            PersonaAssetKind::Sticker => {
+                return Err(NuonoError::Validation(
+                    "个人角色卡暂不支持表情包槽位".into(),
+                ));
+            }
         }
         let card = model.update(&tx).await?;
         tx.commit().await?;

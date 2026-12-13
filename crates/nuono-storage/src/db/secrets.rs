@@ -58,6 +58,11 @@ pub const SECRET_KEYS: &[&str] = &[
     "ai.web.exa_api_key",
     "ai.web.firecrawl_api_key",
     "ai.web.jina_api_key",
+    "ai.web.deepseek_api_key",
+    "ai.web.anysearch_api_key",
+    "ai.web.bocha_api_key",
+    "ai.web.brave_api_key",
+    "ai.web.serper_api_key",
     "metrics.token",
     "mail.smtp_password",
 ];

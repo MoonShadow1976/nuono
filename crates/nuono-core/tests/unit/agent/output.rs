@@ -59,6 +59,7 @@ fn task(
             } else {
                 "模型调用中断".into()
             },
+            sticker: None,
         })
     })
 }

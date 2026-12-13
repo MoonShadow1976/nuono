@@ -135,6 +135,7 @@ async fn notice_events_route_only_through_filter_plugin_host_and_publish() {
         vec![
             RuntimeEventStage::Filter,
             RuntimeEventStage::PluginHost,
+            RuntimeEventStage::AgentRuntime,
             RuntimeEventStage::EventPublish,
         ]
     );

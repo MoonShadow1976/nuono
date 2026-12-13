@@ -44,6 +44,7 @@ impl AiService for Model {
             id: "fixture-response".into(),
             model: "fixture-model".into(),
             content: "收到".into(),
+            reasoning: None,
             usage: UsageInfo {
                 prompt_tokens: 1,
                 completion_tokens: 1,

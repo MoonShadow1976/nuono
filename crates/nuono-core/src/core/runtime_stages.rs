@@ -777,7 +777,36 @@ impl RuntimeEventStageHandler for AgentRuntimeStage {
         {
             return Ok(());
         }
-        let context = if let Some(event) = &ctx.domain_event {
+        let context = if ctx.is_notice && !ctx.is_message {
+            let Some(mut poke) = nuono_app::agent::AgentContext::from_poke_event(
+                ctx.bot_id,
+                &ctx.event,
+                ctx.domain_event.as_ref(),
+            ) else {
+                return Ok(());
+            };
+            let bound = match nuono_app::persona::PersonaBindingKey::from_context(&poke) {
+                Some(key) => self.db.resolve_ai_persona(&key).await.ok().flatten(),
+                None => None,
+            };
+            let persona = match bound {
+                Some(found) => Some(found),
+                None => self
+                    .db
+                    .resolve_default_ai_persona(matches!(
+                        poke.message_type.as_str(),
+                        "group" | "channel"
+                    ))
+                    .await
+                    .ok()
+                    .flatten(),
+            };
+            if !persona.as_ref().is_some_and(|p| p.poke_enabled) {
+                return Ok(());
+            }
+            poke.persona = persona;
+            Some(poke)
+        } else if let Some(event) = &ctx.domain_event {
             nuono_app::agent::AgentContext::from_domain_event(event)
         } else {
             nuono_app::agent::AgentContext::from_runtime_event(ctx.bot_id, &ctx.event)
@@ -785,6 +814,7 @@ impl RuntimeEventStageHandler for AgentRuntimeStage {
         let Some(mut context) = context else {
             return Ok(());
         };
+        let reply_message_type = context.message_type.clone();
         context.quota_account_id = resolved_account_id;
         context.quota_group_id = resolved_group_id;
         let policy = self.agent_runtime.output_policy(&context).await;
@@ -816,7 +846,13 @@ impl RuntimeEventStageHandler for AgentRuntimeStage {
             }
         };
         // 提取并保留原生传输通道或旧版发送端供后台回复任务使用，同时立即释放入站事件循环。
-        let reply_context = ctx.reply_context();
+        let mut reply_context = ctx.reply_context();
+        if ctx.is_notice
+            && let Some(obj) = reply_context.event.as_object_mut()
+        {
+            obj.entry("message_type".to_owned())
+                .or_insert_with(|| serde_json::json!(reply_message_type));
+        }
         let delivery = self
             .agent_runtime
             .spawn_reply(async move {

@@ -10,7 +10,7 @@ publish.workspace = true
 
 [dependencies]
 nuono-adapter = { workspace = true }
-nuono-plugin = { workspace = true, features = ["image"] }
+nuono-plugin = { workspace = true, features = ["image", "obscura"] }
 nuono-host-ext = { workspace = true }
 nuono-storage = { workspace = true }
 nuono-error = { workspace = true, features = ["database"] }
@@ -50,8 +50,7 @@ dashmap = { workspace = true }
 async-trait = { workspace = true }
 uuid = { workspace = true }
 base64 = { workspace = true }
-image = { workspace = true }
-ab_glyph = "0.2.32"
+nuono-canvas = { workspace = true, features = ["text"] }
 unicode-width = { workspace = true }
 
 # WebSocket 与 OneBot

@@ -27,6 +27,13 @@ fn secret_field_mut<'a>(
             SecretField::Opt(&mut cfg.ai.web.credentials.firecrawl_api_key)
         }
         "ai.web.jina_api_key" => SecretField::Opt(&mut cfg.ai.web.credentials.jina_api_key),
+        "ai.web.deepseek_api_key" => SecretField::Opt(&mut cfg.ai.web.credentials.deepseek_api_key),
+        "ai.web.anysearch_api_key" => {
+            SecretField::Opt(&mut cfg.ai.web.credentials.anysearch_api_key)
+        }
+        "ai.web.bocha_api_key" => SecretField::Opt(&mut cfg.ai.web.credentials.bocha_api_key),
+        "ai.web.brave_api_key" => SecretField::Opt(&mut cfg.ai.web.credentials.brave_api_key),
+        "ai.web.serper_api_key" => SecretField::Opt(&mut cfg.ai.web.credentials.serper_api_key),
         "metrics.token" => SecretField::Opt(&mut cfg.metrics.token),
         "mail.smtp_password" => SecretField::Opt(&mut cfg.mail.smtp_password),
         _ => return None,

@@ -33,8 +33,11 @@ impl nuono_app::agent::ports::ModelProviderFactory for BuiltinModelProviderFacto
         &self,
         config: &crate::ai::AiConfig,
     ) -> Result<Arc<dyn crate::ai::AiService>, crate::ai::AiError> {
-        crate::ai::usage_tracking::from_config(config, &self.db)
-            .map(|provider| Arc::new(provider) as Arc<dyn crate::ai::AiService>)
+        crate::ai::usage_tracking::from_config(config, &self.db).map(|provider| {
+            Arc::new(crate::ai::image_inline::ImageResolvingAiService::new(
+                provider,
+            )) as Arc<dyn crate::ai::AiService>
+        })
     }
 }
 /// 宿主装配门面；通过显式委托提供应用能力，避免隐式暴露内部 runtime 的全部 API。

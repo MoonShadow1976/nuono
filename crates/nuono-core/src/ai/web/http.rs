@@ -1,16 +1,31 @@
-use super::{WebError, WebErrorCode, WebSettings, WebTransport, providers::ProviderRequest};
+use super::{
+    WebError, WebErrorCode, WebProxyMode, WebResult, WebSettings, WebTransport, local_fetch,
+    providers::{ProviderRequest, ResponseFormat},
+};
 use futures::StreamExt;
+use nuono_plugin::PluginTaskScope;
 use reqwest::{
     Client, Method, StatusCode,
     header::{LOCATION, RANGE},
 };
 use std::{
     net::{IpAddr, SocketAddr, UdpSocket},
+    sync::Arc,
     time::Duration,
 };
 use url::{Host, Url};
 
-pub(super) struct SafeHttp;
+pub(super) struct SafeHttp {
+    browser_scope: Arc<PluginTaskScope>,
+}
+
+impl Default for SafeHttp {
+    fn default() -> Self {
+        Self {
+            browser_scope: Arc::new(PluginTaskScope::new("host-web-browser")),
+        }
+    }
+}
 
 pub(super) fn public_ip(ip: IpAddr) -> bool {
     match ip {
@@ -40,7 +55,7 @@ pub(super) fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
-pub(super) fn public_url(raw: &str) -> Result<Url, WebError> {
+pub(crate) fn public_url(raw: &str) -> Result<Url, WebError> {
     if raw.len() > 4096 || raw.chars().any(char::is_control) {
         return Err(WebError::new(WebErrorCode::UnsafeUrl));
     }
@@ -110,35 +125,83 @@ fn reject_host_address(address: SocketAddr) -> Result<(), WebError> {
     Ok(())
 }
 
-async fn client(url: &Url, settings: &WebSettings) -> Result<Client, WebError> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| WebError::new(WebErrorCode::UnsafeUrl))?;
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| WebError::new(WebErrorCode::UnsafeUrl))?;
-    let addresses = checked_addresses(
-        tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
-            .await
-            .map_err(|_| WebError::new(WebErrorCode::Dns))?
-            .collect(),
-    )?;
-    for address in &addresses {
-        reject_host_address(*address)?;
-    }
-    Client::builder()
-        .no_proxy()
+pub(crate) async fn pinned_client(url: &Url, settings: &WebSettings) -> Result<Client, WebError> {
+    let builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .referer(false)
         .timeout(Duration::from_secs(settings.timeout_secs))
         .connect_timeout(Duration::from_secs(settings.timeout_secs.min(10)))
-        .resolve_to_addrs(host, &addresses)
-        .user_agent("Nuono-Web/0.4")
-        .build()
-        .map_err(|_| WebError::new(WebErrorCode::Network))
+        .user_agent("Nuono-Web/0.4");
+
+    match settings.proxy_mode {
+        WebProxyMode::Direct => {
+            let host = url
+                .host_str()
+                .ok_or_else(|| WebError::new(WebErrorCode::UnsafeUrl))?;
+            let port = url
+                .port_or_known_default()
+                .ok_or_else(|| WebError::new(WebErrorCode::UnsafeUrl))?;
+            let addresses = checked_addresses(
+                tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
+                    .await
+                    .map_err(|_| WebError::new(WebErrorCode::Dns))?
+                    .collect(),
+            )?;
+            for address in &addresses {
+                reject_host_address(*address)?;
+            }
+            builder
+                .no_proxy()
+                .resolve_to_addrs(host, &addresses)
+                .build()
+                .map_err(|_| WebError::new(WebErrorCode::Network))
+        }
+        WebProxyMode::System => {
+            // 系统代理模式：沿用 public_url 拦截私网/本机字面地址，允许由系统代理或环境变量解析并转发公网域名（兼容 Clash Fake-IP）。
+            builder
+                .build()
+                .map_err(|_| WebError::new(WebErrorCode::Network))
+        }
+        WebProxyMode::Custom => {
+            let raw = settings.proxy_url.trim();
+            if raw.is_empty() {
+                return Err(WebError::new(WebErrorCode::InvalidSettings));
+            }
+            let proxy = reqwest::Proxy::all(raw)
+                .map_err(|_| WebError::new(WebErrorCode::InvalidSettings))?;
+            builder
+                .no_proxy()
+                .proxy(proxy)
+                .build()
+                .map_err(|_| WebError::new(WebErrorCode::Network))
+        }
+    }
 }
 
-fn request_error(error: reqwest::Error) -> WebError {
+fn custom_host_client(settings: &WebSettings) -> Result<Client, WebError> {
+    let builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .timeout(Duration::from_secs(settings.timeout_secs))
+        .connect_timeout(Duration::from_secs(settings.timeout_secs.min(10)))
+        .user_agent("Nuono-Web/0.4");
+    match settings.proxy_mode {
+        WebProxyMode::Direct => builder.no_proxy().build(),
+        WebProxyMode::System => builder.build(),
+        WebProxyMode::Custom => {
+            let raw = settings.proxy_url.trim();
+            if raw.is_empty() {
+                return Err(WebError::new(WebErrorCode::InvalidSettings));
+            }
+            let proxy = reqwest::Proxy::all(raw)
+                .map_err(|_| WebError::new(WebErrorCode::InvalidSettings))?;
+            builder.no_proxy().proxy(proxy).build()
+        }
+    }
+    .map_err(|_| WebError::new(WebErrorCode::Network))
+}
+
+pub(super) fn request_error(error: reqwest::Error) -> WebError {
     WebError::new(if error.is_timeout() {
         WebErrorCode::Timeout
     } else {
@@ -146,7 +209,7 @@ fn request_error(error: reqwest::Error) -> WebError {
     })
 }
 
-fn status_error(status: StatusCode) -> WebError {
+pub(super) fn status_error(status: StatusCode) -> WebError {
     WebError::new(match status.as_u16() {
         301 | 302 | 303 | 307 | 308 => WebErrorCode::Redirect,
         401 | 403 => WebErrorCode::Unauthorized,
@@ -162,11 +225,23 @@ fn provider_endpoint(url: &Url) -> bool {
         && url.port_or_known_default() == Some(443)
         && matches!(
             url.host_str(),
-            Some("api.tavily.com" | "api.exa.ai" | "api.firecrawl.dev" | "r.jina.ai" | "s.jina.ai")
+            Some(
+                "api.tavily.com"
+                    | "api.exa.ai"
+                    | "api.firecrawl.dev"
+                    | "r.jina.ai"
+                    | "s.jina.ai"
+                    | "api.deepseek.com"
+                    | "api.anysearch.com"
+                    | "api.bochaai.com"
+                    | "api.search.brave.com"
+                    | "google.serper.dev"
+                    | "html.duckduckgo.com"
+            )
         )
 }
 
-pub(super) fn redirect_target(current: &Url, location: &str) -> Result<Url, WebError> {
+pub(crate) fn redirect_target(current: &Url, location: &str) -> Result<Url, WebError> {
     let next = current
         .join(location)
         .map_err(|_| WebError::new(WebErrorCode::Redirect))?;
@@ -176,10 +251,10 @@ pub(super) fn redirect_target(current: &Url, location: &str) -> Result<Url, WebE
     public_url(next.as_str())
 }
 
-pub(super) async fn response_json(
+pub(crate) async fn response_bytes(
     response: reqwest::Response,
     maximum: usize,
-) -> Result<serde_json::Value, WebError> {
+) -> Result<Vec<u8>, WebError> {
     if !response.status().is_success() {
         return Err(status_error(response.status()));
     }
@@ -198,6 +273,15 @@ pub(super) async fn response_json(
         }
         body.extend_from_slice(&chunk);
     }
+    Ok(body)
+}
+
+#[cfg(test)]
+pub(super) async fn response_json(
+    response: reqwest::Response,
+    maximum: usize,
+) -> Result<serde_json::Value, WebError> {
+    let body = response_bytes(response, maximum).await?;
     serde_json::from_slice(&body).map_err(|_| WebError::new(WebErrorCode::InvalidResponse))
 }
 
@@ -208,25 +292,43 @@ impl WebTransport for SafeHttp {
         wire: ProviderRequest,
         settings: &WebSettings,
     ) -> Result<serde_json::Value, WebError> {
-        if !provider_endpoint(&wire.url) {
-            return Err(WebError::new(WebErrorCode::UnsafeUrl));
-        }
-        let client = client(&wire.url, settings).await?;
+        let client = if wire.allow_custom_host {
+            if !matches!(wire.url.scheme(), "http" | "https")
+                || wire.url.host_str().is_none()
+                || !wire.url.username().is_empty()
+                || wire.url.password().is_some()
+            {
+                return Err(WebError::new(WebErrorCode::UnsafeUrl));
+            }
+            custom_host_client(settings)?
+        } else {
+            if !provider_endpoint(&wire.url) {
+                return Err(WebError::new(WebErrorCode::UnsafeUrl));
+            }
+            pinned_client(&wire.url, settings).await?
+        };
         let mut request = client.request(wire.method, wire.url).headers(wire.headers);
         if let Some(body) = wire.body {
             request = request.json(&body);
         }
-        response_json(
+        let bytes = response_bytes(
             request.send().await.map_err(request_error)?,
             settings.max_response_bytes,
         )
-        .await
+        .await?;
+        match wire.response_format {
+            ResponseFormat::Json => serde_json::from_slice(&bytes)
+                .map_err(|_| WebError::new(WebErrorCode::InvalidResponse)),
+            ResponseFormat::Html => Ok(serde_json::Value::String(
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )),
+        }
     }
 
     async fn preflight(&self, mut url: Url, settings: &WebSettings) -> Result<Url, WebError> {
         for hop in 0..=5 {
             url = public_url(url.as_str())?;
-            let client = client(&url, settings).await?;
+            let client = pinned_client(&url, settings).await?;
             let mut response = client
                 .request(Method::HEAD, url.clone())
                 .send()
@@ -259,6 +361,18 @@ impl WebTransport for SafeHttp {
             }
         }
         Err(WebError::new(WebErrorCode::Redirect))
+    }
+
+    async fn fetch_local(&self, url: &Url, settings: &WebSettings) -> Result<WebResult, WebError> {
+        local_fetch::fetch_local_http(url, settings).await
+    }
+
+    async fn fetch_browser(
+        &self,
+        url: &Url,
+        settings: &WebSettings,
+    ) -> Result<WebResult, WebError> {
+        local_fetch::fetch_with_browser(&self.browser_scope, url, settings).await
     }
 }
 

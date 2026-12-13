@@ -182,3 +182,145 @@ async fn stale_unbinding_never_removes_a_reassigned_persona() {
     db.remove_ai_persona_binding_if(&key, SECOND).await.unwrap();
     db.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn persona_controls_persist_across_create_update_and_resolve() {
+    use nuono_app::persona::{PersonaCapabilityTier, PersonaReplyLength};
+
+    let db = test_support::test_db(3).await;
+    let mut create = input("小菲比");
+    create.trigger_keywords = vec![
+        " 小菲比 ".into(),
+        "Phoebe".into(),
+        "phoebe".into(),
+        "".into(),
+    ];
+    create.poke_enabled = true;
+    create.capability_tier = PersonaCapabilityTier::ChatOnly;
+    create.reply_length = PersonaReplyLength::Brief;
+
+    let created = db.create_ai_persona(FIRST, create).await.unwrap();
+    assert_eq!(created.trigger_keywords, vec!["小菲比", "Phoebe"]);
+    assert!(created.poke_enabled);
+    assert_eq!(created.capability_tier, PersonaCapabilityTier::ChatOnly);
+    assert_eq!(created.reply_length, PersonaReplyLength::Brief);
+
+    let b = binding(FIRST);
+    let key = b.key();
+    db.upsert_ai_persona_binding(b).await.unwrap();
+    let resolved = db.resolve_ai_persona(&key).await.unwrap().unwrap();
+    assert_eq!(resolved.trigger_keywords, vec!["小菲比", "Phoebe"]);
+    assert!(resolved.poke_enabled);
+    assert_eq!(resolved.capability_tier, PersonaCapabilityTier::ChatOnly);
+    assert_eq!(resolved.reply_length, PersonaReplyLength::Brief);
+
+    let mut update = input("小菲比");
+    update.trigger_keywords = vec!["菲比".into()];
+    update.poke_enabled = false;
+    update.capability_tier = PersonaCapabilityTier::LowRisk;
+    update.reply_length = PersonaReplyLength::Detailed;
+    let updated = db.update_ai_persona(FIRST, 1, update).await.unwrap();
+    assert_eq!(updated.trigger_keywords, vec!["菲比"]);
+    assert!(!updated.poke_enabled);
+    assert_eq!(updated.capability_tier, PersonaCapabilityTier::LowRisk);
+    assert_eq!(updated.reply_length, PersonaReplyLength::Detailed);
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn persona_scope_demotes_conflicts_and_default_assistant_seeds_once() {
+    use nuono_app::persona::{DEFAULT_ASSISTANT_PERSONA_ID, PersonaScope};
+
+    let db = test_support::test_db(3).await;
+    // 首次初始化自动创建一张全局兜底的「默认助手」角色卡，且重复调用幂等。
+    assert!(db.seed_default_ai_persona_once().await.unwrap());
+    assert!(!db.seed_default_ai_persona_once().await.unwrap());
+    let default_card = db
+        .get_ai_persona(DEFAULT_ASSISTANT_PERSONA_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(default_card.scope, PersonaScope::Global);
+    assert_eq!(
+        db.resolve_default_ai_persona(true)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        DEFAULT_ASSISTANT_PERSONA_ID
+    );
+    assert_eq!(
+        db.resolve_default_ai_persona(false)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        DEFAULT_ASSISTANT_PERSONA_ID
+    );
+
+    // 新建「全局群聊」角色时，原「全局启用」的默认助手自动平滑收窄为「全局私聊」，互不冲突。
+    let mut group_default = input("群聊兜底");
+    group_default.scope = PersonaScope::AllGroups;
+    db.create_ai_persona(FIRST, group_default).await.unwrap();
+    assert_eq!(
+        db.resolve_default_ai_persona(true)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        FIRST
+    );
+    assert_eq!(
+        db.resolve_default_ai_persona(false)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        DEFAULT_ASSISTANT_PERSONA_ID
+    );
+    let narrowed = db
+        .get_ai_persona(DEFAULT_ASSISTANT_PERSONA_ID)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(narrowed.scope, PersonaScope::AllPrivate);
+    assert_eq!(narrowed.revision, 2);
+
+    // 管理员主动删除默认助手后，再次触发初始化也不会死灰复燃。
+    db.delete_ai_persona(DEFAULT_ASSISTANT_PERSONA_ID, narrowed.revision)
+        .await
+        .unwrap();
+    assert!(!db.seed_default_ai_persona_once().await.unwrap());
+    assert!(
+        db.get_ai_persona(DEFAULT_ASSISTANT_PERSONA_ID)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    db.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn persona_stickers_support_cas_add_remove_and_resolve() {
+    use nuono_app::persona::PersonaSticker;
+
+    let db = test_support::test_db(3).await;
+    db.create_ai_persona(FIRST, input("小菲比")).await.unwrap();
+    let sticker = PersonaSticker {
+        id: SECOND.into(),
+        label: " 开心 ".into(),
+        filename: format!("{SECOND}.gif"),
+    };
+    let added = db.add_persona_sticker(FIRST, sticker, 1).await.unwrap();
+    assert_eq!(added.revision, 2);
+    assert_eq!(added.stickers.len(), 1);
+    assert_eq!(added.stickers[0].label, "开心");
+
+    // 过期版本必须被 CAS 拒绝。
+    assert!(db.remove_persona_sticker(FIRST, SECOND, 1).await.is_err());
+
+    let removed = db.remove_persona_sticker(FIRST, SECOND, 2).await.unwrap();
+    assert_eq!(removed.revision, 3);
+    assert!(removed.stickers.is_empty());
+    db.shutdown().await.unwrap();
+}

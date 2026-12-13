@@ -31,8 +31,12 @@ impl RuntimeSettingsPrecondition for WebRevision<'_> {
         let mut current: WebSettings = serde_json::from_value(value)?;
         current.credentials = Default::default();
         for provider in WebProvider::ALL {
-            *current.credentials.field_mut(provider) =
-                stored.secrets.get(provider.secret_key()).cloned();
+            if let (Some(secret_key), Some(field)) = (
+                provider.secret_key(),
+                current.credentials.field_mut(provider),
+            ) {
+                *field = stored.secrets.get(secret_key).cloned();
+            }
         }
         if web_settings_revision(&current)? != self.expected {
             return Err(NuonoError::Conflict(
@@ -59,13 +63,14 @@ impl ConfigManager {
                 "联网设置需要有效的补丁和版本号".into(),
             ));
         }
-        if settings
-            .as_object()
-            .is_some_and(|o| o.keys().any(|key| key != "search" && key != "fetch"))
-            || secrets
+        if settings.as_object().is_some_and(|o| {
+            o.keys()
+                .any(|key| !matches!(key.as_str(), "search" | "fetch" | "proxy" | "cite_sources"))
+        }) || secrets.iter().any(|(key, _)| {
+            !WebProvider::ALL
                 .iter()
-                .any(|(key, _)| !WebProvider::ALL.iter().any(|p| p.secret_key() == key))
-        {
+                .any(|p| p.secret_key() == Some(key.as_str()))
+        }) {
             return Err(NuonoError::ConfigValidation(
                 "联网配置包含不支持的字段".into(),
             ));

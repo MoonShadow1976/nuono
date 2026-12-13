@@ -19,6 +19,12 @@ pub struct Model {
     pub language: String,
     pub tts_provider: Option<String>,
     pub voice_id: Option<String>,
+    pub scope: String,
+    pub trigger_keywords: String,
+    pub poke_enabled: bool,
+    pub capability_tier: String,
+    pub reply_length: String,
+    pub stickers: String,
     pub revision: i64,
     pub updated_at: crate::clock::UtcMillis,
 }

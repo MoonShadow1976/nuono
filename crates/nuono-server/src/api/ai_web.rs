@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use nuono_app::web_settings::{SearchDepth, WebProvider, WebSettings, WebStrategy};
+use nuono_app::web_settings::{SearchDepth, WebProvider, WebProxyMode, WebSettings, WebStrategy};
 use nuono_core::{config::web_settings_revision, db::RuntimeConfigPatch};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,6 +25,8 @@ struct WebConfigResponse {
     revision: String,
     search: Value,
     fetch: Value,
+    proxy: Value,
+    cite_sources: bool,
     providers: Vec<ProviderStatus>,
 }
 #[derive(Serialize, utoipa::ToSchema)]
@@ -33,6 +35,8 @@ struct ProviderStatus {
     id: String,
     name: String,
     api_key_configured: bool,
+    requires_api_key: bool,
+    supports_api_key: bool,
     supports_search: bool,
     supports_fetch: bool,
 }
@@ -41,14 +45,18 @@ fn response(settings: &WebSettings) -> Result<WebConfigResponse, nuono_core::err
         revision: web_settings_revision(settings)?,
         search: serde_json::to_value(&settings.search)?,
         fetch: serde_json::to_value(&settings.fetch)?,
+        proxy: serde_json::to_value(&settings.proxy)?,
+        cite_sources: settings.cite_sources,
         providers: WebProvider::ALL
             .into_iter()
             .map(|p| ProviderStatus {
                 id: p.id().into(),
                 name: p.name().into(),
                 api_key_configured: settings.credentials.key(p).is_some(),
-                supports_search: true,
-                supports_fetch: true,
+                requires_api_key: p.requires_api_key(),
+                supports_api_key: p.supports_api_key(),
+                supports_search: p.supports_search(),
+                supports_fetch: p.supports_fetch(),
             })
             .collect(),
     })
@@ -91,6 +99,8 @@ struct SearchPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type=Option<String>)]
     search_depth: Option<SearchDepth>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    searxng_url: Option<String>,
 }
 #[derive(Debug, Default, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -112,12 +122,24 @@ struct FetchPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_content_chars: Option<usize>,
 }
+#[derive(Debug, Default, Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+#[schema(as = api::ai_web::ProxyPatch)]
+struct ProxyPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type=Option<String>)]
+    mode: Option<WebProxyMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+}
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 #[schema(as = api::ai_web::WebConfigPatch)]
 struct WebConfigPatch {
     search: Option<SearchPatch>,
     fetch: Option<FetchPatch>,
+    proxy: Option<ProxyPatch>,
+    cite_sources: Option<bool>,
     /// 未提供的键或空字符串表示保持原密钥不变；显式传 `null` 表示清除对应密钥。
     #[serde(default)]
     #[schema(write_only, value_type=Object)]
@@ -132,12 +154,21 @@ impl WebConfigPatch {
         if let Some(value) = self.fetch {
             settings.insert("fetch".into(), json!(value));
         }
+        if let Some(value) = self.proxy {
+            settings.insert("proxy".into(), json!(value));
+        }
+        if let Some(value) = self.cite_sources {
+            settings.insert("cite_sources".into(), json!(value));
+        }
         let mut secrets = vec![];
         for (id, key) in self.api_keys {
             let provider = WebProvider::ALL
                 .into_iter()
                 .find(|p| p.id() == id)
                 .ok_or("不支持的联网服务")?;
+            let Some(secret_key) = provider.secret_key() else {
+                return Err("该联网服务无需 API 密钥".into());
+            };
             let key = match key {
                 Some(key) if key.trim().is_empty() => continue,
                 Some(key) if key.len() > 4096 || key.chars().any(char::is_control) => {
@@ -146,7 +177,7 @@ impl WebConfigPatch {
                 Some(key) => Some(key.trim().to_owned()),
                 None => None,
             };
-            secrets.push((provider.secret_key().into(), key));
+            secrets.push((secret_key.into(), key));
         }
         Ok(RuntimeConfigPatch {
             settings: Value::Object(settings),

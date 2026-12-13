@@ -91,13 +91,27 @@ pub struct AIConfig {
     /// 机器人自动回复子开关（群聊 @机器人 / 私聊触发）；仅在 AI 总开关开启时生效。
     #[serde(default)]
     pub reply_enabled: bool,
+    /// 机器人自动回复时是否引用原消息（QQ 官机因平台协议强制要求仍保留被动回复关联）。
+    #[serde(default = "default_quote_reply")]
+    pub quote_reply: bool,
     pub provider: String,
     pub model: String,
     pub api_key: Option<String>,
     pub endpoint: Option<String>,
     pub temperature: f32,
     pub max_tokens: u32,
-    pub system_prompt: Option<String>,
+    /// 单次 Agent 任务最大推理轮次（默认 25）。
+    #[serde(default = "default_run_max_rounds")]
+    pub run_max_rounds: u32,
+    /// 单次 Agent 任务最大工具调用次数（默认 64）。
+    #[serde(default = "default_run_max_tool_calls")]
+    pub run_max_tool_calls: u32,
+    /// 单次 Agent 任务累计 Token 预算上限（默认 128000）。
+    #[serde(default = "default_run_max_tokens")]
+    pub run_max_tokens: u64,
+    /// 单次 Agent 任务最长执行时限（秒，默认 180）。
+    #[serde(default = "default_run_timeout_secs")]
+    pub run_timeout_secs: u64,
     #[serde(default)]
     pub provider_fallback_chain: Vec<String>,
     #[serde(default = "default_provider_timeout_secs")]
@@ -177,6 +191,26 @@ fn default_agent_memory_auto_extract_enabled() -> bool {
     true
 }
 
+fn default_quote_reply() -> bool {
+    true
+}
+
+fn default_run_max_rounds() -> u32 {
+    25
+}
+
+fn default_run_max_tool_calls() -> u32 {
+    64
+}
+
+fn default_run_max_tokens() -> u64 {
+    128_000
+}
+
+fn default_run_timeout_secs() -> u64 {
+    180
+}
+
 impl Default for AIConfig {
     fn default() -> Self {
         Self {
@@ -185,13 +219,17 @@ impl Default for AIConfig {
             web: Default::default(),
             enabled: false,
             reply_enabled: false,
+            quote_reply: default_quote_reply(),
             provider: String::new(),
             model: String::new(),
             api_key: None,
             endpoint: None,
             temperature: 0.7,
             max_tokens: 2048,
-            system_prompt: None,
+            run_max_rounds: default_run_max_rounds(),
+            run_max_tool_calls: default_run_max_tool_calls(),
+            run_max_tokens: default_run_max_tokens(),
+            run_timeout_secs: default_run_timeout_secs(),
             provider_fallback_chain: Vec::new(),
             provider_timeout_secs: default_provider_timeout_secs(),
             provider_health_fuse_enabled: default_provider_health_fuse_enabled(),
@@ -266,7 +304,7 @@ impl AIConfig {
             max_tokens: self.max_tokens,
             temperature: self.temperature,
             context_length: 128000,
-            system_prompt: self.system_prompt.clone(),
+            system_prompt: None,
             extra: HashMap::new(),
         }
     }

@@ -89,12 +89,16 @@ async fn discovery_reuses_only_the_selected_providers_key_at_its_saved_endpoint(
         base_url: base.into(),
         api_key: None,
         provider_id: Some(pid),
+        protocol: None,
     };
     assert_eq!(
         resolve_discovery_key(&state.db, &payload, base)
             .await
             .unwrap(),
-        "fixture-private-secret"
+        (
+            "fixture-private-secret".to_owned(),
+            Some("openai_compatible".to_owned())
+        )
     );
     assert!(
         resolve_discovery_key(&state.db, &payload, "https://other.invalid/v1")
@@ -112,7 +116,7 @@ async fn discovery_reuses_only_the_selected_providers_key_at_its_saved_endpoint(
         resolve_discovery_key(&state.db, &payload, "https://other.invalid/v1")
             .await
             .unwrap(),
-        "explicitly-entered-key"
+        ("explicitly-entered-key".to_owned(), None)
     );
     payload.api_key = None;
     payload.provider_id = Some(i64::MAX);
@@ -233,4 +237,28 @@ async fn transactional_storage_failure_is_500_without_a_partial_model_or_secret_
     assert!(!body.to_string().contains("fixture-private-secret"));
     assert!(state.db.list_ai_models().await.unwrap().is_empty());
     state.db.shutdown().await.unwrap();
+}
+
+#[test]
+fn parse_remote_model_list_handles_openai_anthropic_and_gemini() {
+    let openai =
+        parse_remote_model_list(r#"{"data":[{"id":"gpt-4o-mini"}]}"#, "openai_compatible").unwrap();
+    assert_eq!(openai.len(), 1);
+    assert_eq!(openai[0].id, "gpt-4o-mini");
+
+    let anthropic = parse_remote_model_list(
+        r#"{"data":[{"id":"claude-sonnet-4-20250514","display_name":"Claude Sonnet 4"}]}"#,
+        "anthropic",
+    )
+    .unwrap();
+    assert_eq!(anthropic[0].id, "claude-sonnet-4-20250514");
+    assert_eq!(anthropic[0].name, "Claude Sonnet 4");
+
+    let gemini = parse_remote_model_list(
+        r#"{"models":[{"name":"models/gemini-2.5-flash","displayName":"Gemini 2.5 Flash"}]}"#,
+        "gemini",
+    )
+    .unwrap();
+    assert_eq!(gemini[0].id, "gemini-2.5-flash");
+    assert_eq!(gemini[0].name, "Gemini 2.5 Flash");
 }

@@ -357,7 +357,7 @@ async fn fetch_saved_provider_models(
     else {
         return ApiResponse::from_err(&NuonoError::Validation("该渠道尚未配置 API Key".into()));
     };
-    fetch_remote_model_list(&base_url, api_key).await
+    fetch_remote_model_list(&base_url, api_key, &provider.protocol).await
 }
 
 // ==================== 模型目录与测试 ====================
@@ -604,6 +604,8 @@ pub struct FetchModelsPayload {
     #[schema(value_type = Option<String>)]
     #[serde(default)]
     pub provider_id: Option<i64>,
+    #[serde(default)]
+    pub protocol: Option<String>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -673,18 +675,26 @@ async fn fetch_provider_models(
         Ok(url) => url,
         Err(e) => return ApiResponse::bad_request(e),
     };
-    let api_key = match resolve_discovery_key(&state.db, &body, &base_url).await {
-        Ok(key) => key,
+    let (api_key, saved_protocol) = match resolve_discovery_key(&state.db, &body, &base_url).await {
+        Ok(resolved) => resolved,
         Err(error) => return ApiResponse::from_err(&error),
     };
-    fetch_remote_model_list(&base_url, &api_key).await
+    let protocol = body
+        .protocol
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or(saved_protocol.as_deref())
+        .unwrap_or("openai_compatible");
+    fetch_remote_model_list(&base_url, &api_key, protocol).await
 }
 
 async fn fetch_remote_model_list(
     base_url: &str,
     api_key: &str,
+    protocol: &str,
 ) -> ApiReply<Vec<ProviderModelItem>> {
-    // 重定向逐跳复检，防止通过 302 把 Bearer 密钥带到内网或本机管理面。
+    // 重定向逐跳复检，防止通过 302 把密钥带到内网或本机管理面。
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 {
@@ -700,11 +710,35 @@ async fn fetch_remote_model_list(
         Ok(c) => c,
         Err(e) => return ApiResponse::from_err(&NuonoError::Internal(e.to_string())),
     };
-    let url = format!("{base_url}/models");
 
-    match client
-        .get(&url)
-        .header("Authorization", format!("Bearer {api_key}"))
+    let request = match protocol {
+        "anthropic" => {
+            let url = if let Ok(parsed) = reqwest::Url::parse(base_url)
+                && matches!(parsed.path(), "" | "/")
+            {
+                format!("{base_url}/v1/models")
+            } else {
+                format!("{base_url}/models")
+            };
+            client
+                .get(&url)
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01")
+        }
+        "gemini" => {
+            let base = base_url.strip_suffix("/openai").unwrap_or(base_url);
+            let url = format!("{base}/models");
+            client.get(&url).header("x-goog-api-key", api_key)
+        }
+        _ => {
+            let url = format!("{base_url}/models");
+            client
+                .get(&url)
+                .header("Authorization", format!("Bearer {api_key}"))
+        }
+    };
+
+    match request
         .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
@@ -722,31 +756,10 @@ async fn fetch_remote_model_list(
                 )));
             }
 
-            #[derive(Debug, serde::Deserialize)]
-            struct ModelsResponse {
-                data: Vec<ModelObject>,
-            }
-            #[derive(Debug, serde::Deserialize)]
-            struct ModelObject {
-                id: String,
-            }
-
-            let models_resp: ModelsResponse = match serde_json::from_str(&body_text) {
-                Ok(r) => r,
-                Err(_) => match serde_json::from_str::<Vec<ModelObject>>(&body_text) {
-                    Ok(arr) => ModelsResponse { data: arr },
-                    Err(e) => return ApiResponse::from_err(&NuonoError::Http(e.to_string())),
-                },
+            let models = match parse_remote_model_list(&body_text, protocol) {
+                Ok(list) => list,
+                Err(error) => return ApiResponse::from_err(&NuonoError::Http(error)),
             };
-
-            let models: Vec<ProviderModelItem> = models_resp
-                .data
-                .into_iter()
-                .map(|m| ProviderModelItem {
-                    id: m.id.clone(),
-                    name: m.id,
-                })
-                .collect();
 
             ApiResponse::ok(models)
         }
@@ -758,16 +771,79 @@ async fn fetch_remote_model_list(
     }
 }
 
+fn parse_remote_model_list(
+    body_text: &str,
+    protocol: &str,
+) -> Result<Vec<ProviderModelItem>, String> {
+    if protocol == "gemini" {
+        #[derive(Debug, serde::Deserialize)]
+        struct GeminiModelsResponse {
+            #[serde(default)]
+            models: Vec<GeminiModelObject>,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct GeminiModelObject {
+            name: String,
+            #[serde(rename = "displayName")]
+            display_name: Option<String>,
+        }
+        let parsed: GeminiModelsResponse =
+            serde_json::from_str(body_text).map_err(|e| e.to_string())?;
+        return Ok(parsed
+            .models
+            .into_iter()
+            .map(|m| {
+                let id = m.name.strip_prefix("models/").unwrap_or(&m.name).to_owned();
+                let name = m
+                    .display_name
+                    .filter(|label| !label.trim().is_empty())
+                    .unwrap_or_else(|| id.clone());
+                ProviderModelItem { id, name }
+            })
+            .collect());
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    struct ModelsResponse {
+        data: Vec<ModelObject>,
+    }
+    #[derive(Debug, serde::Deserialize)]
+    struct ModelObject {
+        id: String,
+        display_name: Option<String>,
+    }
+
+    let models_resp: ModelsResponse = match serde_json::from_str(body_text) {
+        Ok(r) => r,
+        Err(_) => match serde_json::from_str::<Vec<ModelObject>>(body_text) {
+            Ok(arr) => ModelsResponse { data: arr },
+            Err(e) => return Err(e.to_string()),
+        },
+    };
+
+    Ok(models_resp
+        .data
+        .into_iter()
+        .map(|m| {
+            let name = m
+                .display_name
+                .filter(|label| !label.trim().is_empty())
+                .unwrap_or_else(|| m.id.clone());
+            ProviderModelItem { id: m.id, name }
+        })
+        .collect())
+}
+
 async fn resolve_discovery_key(
     db: &Database,
     body: &FetchModelsPayload,
     base_url: &str,
-) -> Result<String, NuonoError> {
+) -> Result<(String, Option<String>), NuonoError> {
     if let Some(key) = body.api_key.as_deref().map(str::trim)
         && !key.is_empty()
         && !key.contains("****")
     {
-        return Ok(key.to_owned());
+        return Ok((key.to_owned(), None));
     }
     let Some(provider_id) = body.provider_id else {
         return Err(NuonoError::Validation("需要提供 API Key".into()));
@@ -782,10 +858,11 @@ async fn resolve_discovery_key(
             "服务地址与已保存的渠道不一致，请填写 API Key 后重试".into(),
         ));
     }
-    provider
+    let key = provider
         .api_key
         .filter(|key| !key.trim().is_empty())
-        .ok_or_else(|| NuonoError::Validation("该渠道尚未配置 API Key".into()))
+        .ok_or_else(|| NuonoError::Validation("该渠道尚未配置 API Key".into()))?;
+    Ok((key, Some(provider.protocol)))
 }
 
 #[cfg(test)]
