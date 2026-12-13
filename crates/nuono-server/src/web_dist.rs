@@ -92,6 +92,7 @@ pub(crate) struct WebDistManager {
     data_root: PathBuf,
     base_url: String,
     channel: String,
+    explicit_channel: bool,
     auto_update: bool,
     config: Arc<ConfigManager>,
     active_dir: RwLock<Option<PathBuf>>,
@@ -110,11 +111,13 @@ impl WebDistManager {
             .map(|value| value.trim().trim_end_matches('/').to_string())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
-        let channel = std::env::var("NUONO_WEB_DIST_CHANNEL")
+        let explicit_channel_value = std::env::var("NUONO_WEB_DIST_CHANNEL")
             .ok()
             .map(|value| value.trim().trim_matches('/').to_string())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| format!("v{}", env!("CARGO_PKG_VERSION")));
+            .filter(|value| !value.is_empty());
+        let explicit_channel = explicit_channel_value.is_some();
+        let channel =
+            explicit_channel_value.unwrap_or_else(|| format!("v{}", env!("CARGO_PKG_VERSION")));
         let auto_env = std::env::var("NUONO_WEB_DIST_AUTO_UPDATE")
             .ok()
             .map(|value| {
@@ -179,12 +182,17 @@ impl WebDistManager {
             data_root,
             base_url,
             channel,
+            explicit_channel,
             auto_update,
             config,
             active_dir: RwLock::new(initial_dir),
             status: RwLock::new(status),
             sync_lock: Mutex::new(()),
         })
+    }
+
+    pub(crate) fn needs_initial_fetch(&self) -> bool {
+        self.auto_update && self.active_dir().is_none()
     }
 
     pub(crate) fn active_dir(&self) -> Option<PathBuf> {
@@ -201,18 +209,22 @@ impl WebDistManager {
             .clone()
     }
 
-    /// 后台启动时触发一次非阻塞检查；若首次部署尚无本地前端，同时在短间隔重试一次。
-    pub(crate) async fn run_startup_sync(self: Arc<Self>, shutdown: CancellationToken) {
+    /// 后台同步前端产物：
+    /// - 已有本地缓存时立即检查一次是否有新版本并免重启热切换；
+    /// - 若启动前首次拉取失败（仍无本地前端），短间隔重试一次，网络恢复后自动就绪。
+    pub(crate) async fn run_startup_sync(
+        self: Arc<Self>,
+        delayed_retry: bool,
+        shutdown: CancellationToken,
+    ) {
         if !self.auto_update {
             return;
         }
-        let had_local = self.active_dir().is_some();
-        if !had_local {
-            tracing::info!(
-                channel = %self.channel,
-                base_url = %self.base_url,
-                "未检测到本地前端静态产物，开始从远端拉取 WebUI 资源"
-            );
+        if delayed_retry {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_secs(15)) => {}
+            }
         }
         match tokio::select! {
             () = shutdown.cancelled() => return,
@@ -221,7 +233,7 @@ impl WebDistManager {
             Ok(result) => {
                 if result.outcome == "updated" {
                     tracing::info!(
-                        channel = %self.channel,
+                        channel = %result.status.channel,
                         version = ?result.status.version,
                         sha256 = ?result.status.sha256,
                         "前端静态产物已更新并热切换生效"
@@ -231,7 +243,7 @@ impl WebDistManager {
                 }
             }
             Err(error) => {
-                tracing::warn!(%error, channel = %self.channel, "启动检查前端静态产物失败，服务继续运行");
+                tracing::warn!(%error, channel = %self.channel, "后台检查前端静态产物失败，服务继续运行");
             }
         }
     }
@@ -279,9 +291,6 @@ impl WebDistManager {
     }
 
     async fn sync_locked(&self) -> Result<WebDistSyncResult, String> {
-        let manifest_url = format!("{}/{}/manifest.json", self.base_url, self.channel);
-        validate_fetch_url(&manifest_url)?;
-
         let proxy = self
             .config
             .snapshot()
@@ -291,11 +300,9 @@ impl WebDistManager {
             .map(str::to_string);
         let client = build_http_client(proxy.as_deref())?;
 
-        let manifest_bytes =
-            fetch_bounded(&client, &manifest_url, MAX_MANIFEST_BYTES, MANIFEST_TIMEOUT).await?;
-        let manifest: RemoteManifest = serde_json::from_slice(&manifest_bytes)
-            .map_err(|error| format!("解析前端清单 manifest.json 失败: {error}"))?;
-        validate_manifest(&manifest)?;
+        let candidates = candidate_channels(&self.channel, self.explicit_channel);
+        let (resolved_channel, manifest) =
+            fetch_manifest_with_fallback(&client, &self.base_url, &candidates).await?;
 
         let current_sha = self.status().sha256;
         let has_ready_local = self
@@ -313,7 +320,10 @@ impl WebDistManager {
             });
         }
 
-        let archive_url = format!("{}/{}/{}", self.base_url, self.channel, manifest.archive);
+        let archive_url = format!(
+            "{}/{}/{}",
+            self.base_url, resolved_channel, manifest.archive
+        );
         validate_fetch_url(&archive_url)?;
         let archive_bytes =
             fetch_bounded(&client, &archive_url, MAX_ARCHIVE_BYTES, ARCHIVE_TIMEOUT).await?;
@@ -337,12 +347,12 @@ impl WebDistManager {
 
         let data_root = self.data_root.clone();
         let manifest_clone = manifest.clone();
-        let channel = self.channel.clone();
+        let channel_for_install = resolved_channel.clone();
         let previous_active = read_current_managed(&self.data_root).map(|(_, state)| state.dir);
         let (target_dir, next_state) = tokio::task::spawn_blocking(move || {
             install_archive_atomically(
                 &data_root,
-                &channel,
+                &channel_for_install,
                 &manifest_clone,
                 &archive_bytes,
                 previous_active.as_deref(),
@@ -364,6 +374,7 @@ impl WebDistManager {
                 .write()
                 .unwrap_or_else(|poison| poison.into_inner());
             status.source = "remote".into();
+            status.channel = resolved_channel;
             status.ready = true;
             status.version = Some(next_state.version.clone());
             status.commit = next_state.commit.clone();
@@ -459,6 +470,66 @@ fn validate_manifest(manifest: &RemoteManifest) -> Result<(), String> {
         return Err("前端清单中的 archive 文件名无效".into());
     }
     Ok(())
+}
+
+fn candidate_channels(primary: &str, explicit: bool) -> Vec<String> {
+    if explicit || primary == "latest" {
+        vec![primary.to_string()]
+    } else {
+        vec![primary.to_string(), "latest".to_string()]
+    }
+}
+
+/// 按候选通道顺序拉取并校验 `manifest.json`；当版本通道尚未发布（返回 404 或静态站点回退页）时自动回退到 `latest`。
+async fn fetch_manifest_with_fallback(
+    client: &reqwest::Client,
+    base_url: &str,
+    candidates: &[String],
+) -> Result<(String, RemoteManifest), String> {
+    let mut last_error = String::from("未找到可用的前端静态产物通道");
+    for (index, channel) in candidates.iter().enumerate() {
+        let manifest_url = format!("{base_url}/{channel}/manifest.json");
+        validate_fetch_url(&manifest_url)?;
+        match fetch_bounded(client, &manifest_url, MAX_MANIFEST_BYTES, MANIFEST_TIMEOUT).await {
+            Ok(bytes) => match serde_json::from_slice::<RemoteManifest>(&bytes) {
+                Ok(manifest) => {
+                    validate_manifest(&manifest)?;
+                    if index > 0 {
+                        tracing::info!(
+                            requested = %candidates[0],
+                            resolved = %channel,
+                            version = %manifest.version,
+                            "当前版本专属前端通道尚未发布，已自动切换至 latest 通道"
+                        );
+                    }
+                    return Ok((channel.clone(), manifest));
+                }
+                Err(error) => {
+                    last_error = format!("解析前端清单 manifest.json 失败: {error}");
+                    if index + 1 < candidates.len() {
+                        tracing::debug!(
+                            channel = %channel,
+                            fallback = %candidates[index + 1],
+                            "通道未返回有效 manifest.json，尝试回退"
+                        );
+                        continue;
+                    }
+                }
+            },
+            Err(error) => {
+                last_error = error;
+                if index + 1 < candidates.len() {
+                    tracing::debug!(
+                        channel = %channel,
+                        fallback = %candidates[index + 1],
+                        "拉取版本通道失败，尝试回退"
+                    );
+                    continue;
+                }
+            }
+        }
+    }
+    Err(last_error)
 }
 
 fn build_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
@@ -803,5 +874,21 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
         let err = extract_targz_safely(&evil, &dest).unwrap_err();
         assert!(err.contains("不被允许"));
+    }
+
+    #[test]
+    fn candidate_channels_falls_back_to_latest_only_when_not_explicit() {
+        assert_eq!(
+            candidate_channels("v0.0.16", false),
+            vec!["v0.0.16".to_string(), "latest".to_string()]
+        );
+        assert_eq!(
+            candidate_channels("v0.0.16", true),
+            vec!["v0.0.16".to_string()]
+        );
+        assert_eq!(
+            candidate_channels("latest", false),
+            vec!["latest".to_string()]
+        );
     }
 }

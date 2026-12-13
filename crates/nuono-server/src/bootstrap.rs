@@ -318,6 +318,29 @@ pub(crate) async fn async_main(cli: Cli) -> anyhow::Result<i32> {
         paths.web_dist.clone(),
         cfg_arc.clone(),
     );
+    // 首次启动尚无本地前端静态产物时，在开放 HTTP 端口前先拉取一次，避免打开网页立刻 503；
+    // 若网络异常则记录告警并放行启动，随后由后台任务延迟重试自动恢复。
+    let mut web_dist_needs_delayed_retry = false;
+    let mut web_dist_already_synced = false;
+    if web_dist.needs_initial_fetch() {
+        let web_dist_stage = startup_progress::Stage::new("拉取前端静态产物");
+        match web_dist.sync_once().await {
+            Ok(result) => {
+                web_dist_already_synced = true;
+                info!(
+                    channel = %result.status.channel,
+                    version = ?result.status.version,
+                    sha256 = ?result.status.sha256,
+                    "前端静态产物已就绪"
+                );
+            }
+            Err(error) => {
+                web_dist_needs_delayed_retry = true;
+                warn!(%error, "首次拉取前端静态产物失败，服务将继续启动并在后台重试");
+            }
+        }
+        web_dist_stage.finish();
+    }
     let (http_started, http_start) = tokio::sync::oneshot::channel();
     let runtime_listen_port = Arc::new(OnceLock::new());
     let app_state = AppState {
@@ -375,10 +398,12 @@ pub(crate) async fn async_main(cli: Cli) -> anyhow::Result<i32> {
             background_tasks.token(),
         ),
     );
-    background_tasks.spawn(
-        "web-dist-sync",
-        web_dist.run_startup_sync(background_tasks.token()),
-    );
+    if !web_dist_already_synced {
+        background_tasks.spawn(
+            "web-dist-sync",
+            web_dist.run_startup_sync(web_dist_needs_delayed_retry, background_tasks.token()),
+        );
+    }
     crate::host_maintenance::start(
         &mut background_tasks,
         &manager,

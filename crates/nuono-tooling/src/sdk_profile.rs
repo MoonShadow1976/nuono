@@ -14,6 +14,7 @@ const MAX_TOTAL_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 /// 识别为官方 SDK 或宿主接口层的 crate 名称集合（按展示优先级排序）。
 const OFFICIAL_SDK_CRATES: &[&str] = &[
     "nuono-plugin",
+    "nuono-canvas",
     "nuono-host-ext",
     "nuono-adapter",
     "nuono-ai",

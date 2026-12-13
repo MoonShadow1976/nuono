@@ -797,21 +797,55 @@ fn generate(root: &Path, selected: &[(String, PathBuf)]) -> Result<(String, Stri
     generate_with_sources(root, selected, &sources)
 }
 
-const SHARED_SOURCE_CRATES: &[&str] = &[
-    "nuono-adapter",
-    "nuono-plugin",
-    "nuono-canvas",
-    "nuono-host-ext",
-    "nuono-plugin-macros",
-    "nuono-domain",
-    "nuono-app",
-    "nuono-ai",
-    "nuono-rag",
-    "nuono-memory",
-    "nuono-error",
-];
+/// 不参与外部插件 `[patch]` 重定向的宿主内部 crate。
+const PATCH_EXCLUDED_CRATES: &[&str] = &["nuono-server", "nuono-tooling"];
 
-fn shared_dependency_sources(value: &toml::Value) -> std::collections::BTreeSet<String> {
+/// 动态扫描 `<root>/crates/*/Cargo.toml`，发现当前工作区中可供插件复用的共享 crate。
+/// 这样即便由旧版运行中进程触发源码预编译或跨版本升级，也能自动为新引入的工作区 crate 生成 `[patch]`，
+/// 避免宿主与插件分别链接本地 path 与远端 git 两份同名 crate 导致类型不匹配。
+fn discover_workspace_patch_crates(
+    root: &Path,
+    include_test_sdk: bool,
+) -> Result<std::collections::BTreeMap<String, PathBuf>> {
+    let crates_dir = root.join("crates");
+    let mut discovered = std::collections::BTreeMap::new();
+    let Ok(entries) = fs::read_dir(&crates_dir) else {
+        return Ok(discovered);
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let manifest_path = path.join("Cargo.toml");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let content = fs::read_to_string(&manifest_path)?;
+        let value: toml::Value = toml::from_str(&content)?;
+        let Some(name) = value
+            .get("package")
+            .and_then(|pkg| pkg.get("name"))
+            .and_then(toml::Value::as_str)
+        else {
+            continue;
+        };
+        if PATCH_EXCLUDED_CRATES.contains(&name) {
+            continue;
+        }
+        if !include_test_sdk && name == "nuono-plugin-test" {
+            continue;
+        }
+        discovered.insert(name.to_owned(), path);
+    }
+    Ok(discovered)
+}
+
+fn shared_dependency_sources(
+    value: &toml::Value,
+    workspace_crates: &std::collections::BTreeMap<String, PathBuf>,
+) -> std::collections::BTreeSet<String> {
     let mut sources = std::collections::BTreeSet::new();
     let mut collect = |section: &toml::Value| {
         for kind in ["dependencies", "build-dependencies"] {
@@ -832,7 +866,7 @@ fn shared_dependency_sources(value: &toml::Value) -> std::collections::BTreeSet<
                         .get("package")
                         .and_then(toml::Value::as_str)
                         .unwrap_or(alias);
-                    if !SHARED_SOURCE_CRATES.contains(&package) {
+                    if !workspace_crates.contains_key(package) {
                         continue;
                     }
                     if let Some(git) = dependency.get("git").and_then(toml::Value::as_str) {
@@ -856,21 +890,6 @@ fn shared_dependency_sources(value: &toml::Value) -> std::collections::BTreeSet<
     sources
 }
 
-const LOCAL_DEV_PATCH_CRATES: &[&str] = &[
-    "nuono-adapter",
-    "nuono-plugin",
-    "nuono-canvas",
-    "nuono-plugin-test",
-    "nuono-host-ext",
-    "nuono-plugin-macros",
-    "nuono-domain",
-    "nuono-app",
-    "nuono-ai",
-    "nuono-rag",
-    "nuono-memory",
-    "nuono-error",
-];
-
 /// 为独立插件/适配器本地开发命令注入 `--config patch.*`，让通过 Git 依赖 SDK 的外部工程直接复用本地仓库源码。
 pub(crate) fn apply_local_sdk_patches(
     command: &mut Command,
@@ -880,6 +899,7 @@ pub(crate) fn apply_local_sdk_patches(
     let Ok(content) = fs::read_to_string(manifest_path) else {
         return Ok(());
     };
+    let workspace_crates = discover_workspace_patch_crates(root, true)?;
     let value: toml::Value = toml::from_str(&content)?;
     let mut patches = std::collections::BTreeSet::<(String, String)>::new();
     let mut collect = |section: &toml::Value| {
@@ -890,7 +910,7 @@ pub(crate) fn apply_local_sdk_patches(
                         .get("package")
                         .and_then(toml::Value::as_str)
                         .unwrap_or(alias);
-                    if !LOCAL_DEV_PATCH_CRATES.contains(&package) {
+                    if !workspace_crates.contains_key(package) {
                         continue;
                     }
                     if let Some(git) = dependency.get("git").and_then(toml::Value::as_str) {
@@ -912,12 +932,11 @@ pub(crate) fn apply_local_sdk_patches(
         }
     }
     for (source, name) in patches {
-        let local_crate = root.join("crates").join(&name);
-        if !local_crate.join("Cargo.toml").is_file() {
+        let Some(local_crate) = workspace_crates.get(&name) else {
             continue;
-        }
+        };
         let quoted_source = serde_json::to_string(&source)?;
-        let quoted_path = serde_json::to_string(&external_path(&local_crate).to_string_lossy())?;
+        let quoted_path = serde_json::to_string(&external_path(local_crate).to_string_lossy())?;
         command
             .arg("--config")
             .arg(format!("patch.{quoted_source}.{name}.path={quoted_path}"));
@@ -935,6 +954,7 @@ fn generate_with_sources(
         "[package]\nname=\"nuono-application\"\nversion=\"0.0.1\"\nedition=\"2024\"\npublish=false\n[workspace]\nresolver=\"3\"\n[dependencies]\nnuono-server={{path={}}}\n",
         quote(&external_path(&root.join("crates/nuono-server")).to_string_lossy())?
     );
+    let workspace_crates = discover_workspace_patch_crates(root, false)?;
     let mut factories = Vec::new();
     let mut adapters = Vec::new();
     let mut shared_sources = std::collections::BTreeSet::new();
@@ -961,17 +981,17 @@ fn generate_with_sources(
         }
         if let Ok(content) = fs::read_to_string(path.join("Cargo.toml")) {
             let value: toml::Value = toml::from_str(&content)?;
-            shared_sources.extend(shared_dependency_sources(&value));
+            shared_sources.extend(shared_dependency_sources(&value, &workspace_crates));
         }
     }
     // 即使插件通过外部 Git 仓库或 crates.io 别名引入了共享基础 crate，
     // 也通过 `[patch]` 统一重定向到本地仓库源码，确保宿主、SDK 与插件中的公共类型完全一致。
     for source in shared_sources {
         manifest.push_str(&format!("[patch.{}]\n", quote(&source)?));
-        for name in SHARED_SOURCE_CRATES {
+        for (name, crate_path) in &workspace_crates {
             manifest.push_str(&format!(
                 "{name}={{path={}}}\n",
-                quote(&external_path(&root.join("crates").join(name)).to_string_lossy())?
+                quote(&external_path(crate_path).to_string_lossy())?
             ));
         }
     }
@@ -1919,13 +1939,52 @@ mod tests {
             )
             .unwrap();
             let value: toml::Value = toml::from_str(&manifest).unwrap();
-            for name in ["nuono-plugin", "nuono-app", "nuono-ai", "nuono-rag"] {
+            for name in [
+                "nuono-plugin",
+                "nuono-canvas",
+                "nuono-app",
+                "nuono-ai",
+                "nuono-rag",
+            ] {
                 assert_eq!(
                     value["patch"][source][name]["path"].as_str(),
                     Some(framework.join("crates").join(name).to_str().unwrap()),
                 );
             }
         }
+    }
+
+    #[test]
+    fn dynamic_workspace_crate_discovery_patches_newly_added_crates() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("crates/nuono-future")).unwrap();
+        fs::write(
+            root.path().join("crates/nuono-future/Cargo.toml"),
+            "[package]\nname = \"nuono-future\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.path().join("crates/nuono-server")).unwrap();
+        fs::write(
+            root.path().join("crates/nuono-server/Cargo.toml"),
+            "[package]\nname = \"nuono-server\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.path().join("crates/nuono-plugin-test")).unwrap();
+        fs::write(
+            root.path().join("crates/nuono-plugin-test/Cargo.toml"),
+            "[package]\nname = \"nuono-plugin-test\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let runtime = discover_workspace_patch_crates(root.path(), false).unwrap();
+        assert!(runtime.contains_key("nuono-future"));
+        assert!(!runtime.contains_key("nuono-server"));
+        assert!(!runtime.contains_key("nuono-plugin-test"));
+
+        let dev = discover_workspace_patch_crates(root.path(), true).unwrap();
+        assert!(dev.contains_key("nuono-future"));
+        assert!(dev.contains_key("nuono-plugin-test"));
+        assert!(!dev.contains_key("nuono-server"));
     }
 
     #[test]
