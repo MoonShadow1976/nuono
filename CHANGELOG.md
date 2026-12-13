@@ -1,5 +1,12 @@
 # 更新日志
 
+## v0.0.16（2026-12-14）
+
+### 新增能力
+
+- **前端静态产物解耦与自动热更新**：移出主仓 `nuono-hub/dist` 构建产物，`nuono-server` 启动时自动从 `dist.nuono.win` 检查、SHA-256 校验、安全解压并免重启热切换 WebUI 资源，同时提供 `GET /api/system/web-dist` 与 `POST /api/system/web-dist/sync` 管理接口。
+- **联合事务升级与编译故障隔离**：新增 `POST /store/update-all` 实现框架与已装扩展的统一原子升级、游离 HEAD 自动修复与无损回滚；编译失败时通过编译器诊断精确归因到具体扩展，支持一键暂禁不兼容扩展继续升级及后续恢复编译（`POST /store/enable/{id}`）。
+
 ## v0.0.15（2026-12-14）
 
 ### 新增能力
