@@ -7,6 +7,7 @@ target/
 /adapters/*/
 *.profraw
 *.profdata
+.cargo/config.toml
 
 # 运行时配置与状态
 /nuono.toml
